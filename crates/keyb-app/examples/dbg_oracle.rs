@@ -10,8 +10,10 @@ fn main() {
         for speed in [3.0, 4.5, 6.0, 8.0, 10.0] {
             let alphabet = Alphabet::english_v1();
             let lm = PpmModel::seeded(&alphabet);
-            let mut params = EngineParams::default();
-            params.pan_gain = pan_gain;
+            let params = EngineParams {
+                pan_gain,
+                ..EngineParams::default()
+            };
             let mut e = Engine::new(alphabet, Box::new(lm), params);
             e.set_viewport_px(800.0);
             e.speed_bits = speed;

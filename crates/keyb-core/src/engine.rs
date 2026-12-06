@@ -441,6 +441,13 @@ impl Engine {
         (self.view_lo, self.view_hi)
     }
 
+    /// Whether any live node still has an in-flight partition animation.
+    pub fn is_animating(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.alive && n.anim_target.is_some())
+    }
+
     /// Committed-text changes since the last call, in order (SPEC §8). The
     /// front end forwards these to the injection worker every frame.
     pub fn drain_text_events(&mut self) -> Vec<TextEvent> {
@@ -625,7 +632,20 @@ impl Engine {
             let w = self.nodes[i].hi - self.nodes[i].lo;
             let kids = self.nodes[i].children.clone();
             debug_assert_eq!(kids.len() + 1, target.len());
-            let mut done = true;
+            // Decide snapping atomically at the node level. Snapping individual
+            // cuts lets a snapped cut overtake a still-stepping neighbor,
+            // collapsing the child between them to zero width and corrupting
+            // its subtree on the next remap.
+            let snap_all = kids
+                .iter()
+                .enumerate()
+                .take(kids.len().saturating_sub(1))
+                .all(|(k, &c)| {
+                    let old_hi = self.nodes[c].hi;
+                    let goal = target[k + 1];
+                    let stepped = old_hi + (goal - old_hi) * blend;
+                    (goal - stepped).abs() <= 1e-4 * w
+                });
             let mut cursor = self.nodes[i].lo;
             for (k, &c) in kids.iter().enumerate() {
                 let (old_lo, old_hi) = (self.nodes[c].lo, self.nodes[c].hi);
@@ -633,19 +653,17 @@ impl Engine {
                     self.nodes[i].hi
                 } else {
                     let goal = target[k + 1];
-                    let stepped = old_hi + (goal - old_hi) * blend;
-                    let v = if (goal - stepped).abs() > 1e-4 * w {
-                        done = false;
-                        stepped
-                    } else {
+                    let v = if snap_all {
                         goal
+                    } else {
+                        old_hi + (goal - old_hi) * blend
                     };
-                    v.max(cursor) // snap epsilon must never disorder cuts
+                    v.clamp(cursor, self.nodes[i].hi)
                 };
                 self.remap_subtree(c, old_lo, old_hi, cursor, new_hi);
                 cursor = new_hi;
             }
-            if done {
+            if snap_all {
                 self.nodes[i].anim_target = None;
             }
         }
@@ -653,8 +671,23 @@ impl Engine {
 
     /// Affinely map the subtree at `i` from [old_lo, old_hi] to [lo, hi].
     fn remap_subtree(&mut self, i: usize, old_lo: f64, old_hi: f64, lo: f64, hi: f64) {
-        let scale = (hi - lo) / (old_hi - old_lo).max(f64::MIN_POSITIVE);
+        let old_w = old_hi - old_lo;
+        let scale = if old_w > 0.0 {
+            (hi - lo) / old_w
+        } else {
+            f64::NAN
+        };
         let offset = lo - old_lo * scale;
+        if !scale.is_finite() || !offset.is_finite() {
+            // Degenerate source interval: avoid Inf/NaN propagation by evicting
+            // collapsed descendants so maintain_tree can re-expand cleanly.
+            if self.nodes[i].expanded {
+                self.evict_children(i);
+            }
+            self.nodes[i].lo = lo;
+            self.nodes[i].hi = hi;
+            return;
+        }
         let mut stack = vec![i];
         while let Some(n) = stack.pop() {
             let node = &mut self.nodes[n];
@@ -2386,7 +2419,7 @@ mod tests {
             let contains = lo <= vl && hi >= vh;
             let box_w = (hi - lo) / w;
             let y = (((lo + hi) / 2.0 - vl) / w).clamp(0.0, 1.0);
-            if box_w >= 0.52 && box_w < 0.60 && !contains && !e.pending_syms().is_empty() {
+            if (0.52..0.60).contains(&box_w) && !contains && !e.pending_syms().is_empty() {
                 e.step(
                     PointerInput {
                         dx: 0.0,
@@ -3015,5 +3048,82 @@ mod tests {
         );
         // Zoom state is untouched: reset would also empty the committed buffer.
         assert!(e.committed.is_empty());
+    }
+
+    #[test]
+    fn animate_partitions_never_collapses_or_nans_tiny_neighbors() {
+        let mut e = engine();
+        e.set_viewport_px(1000.0);
+        e.expand(ROOT);
+        let kids = e.nodes[ROOT].children.clone();
+        // Force a tiny child next to a larger neighbor whose cut would snap
+        // before the tiny child's right edge if cuts snapped independently.
+        let n = kids.len();
+        e.nodes[kids[0]].lo = 0.0;
+        e.nodes[kids[0]].hi = 0.50000;
+        e.nodes[kids[1]].lo = 0.50000;
+        e.nodes[kids[1]].hi = 0.50005;
+        let mut cur = 0.50005;
+        let step = (1.0 - cur) / (n - 2) as f64;
+        for &c in &kids[2..n - 1] {
+            e.nodes[c].lo = cur;
+            cur += step;
+            e.nodes[c].hi = cur;
+        }
+        e.nodes[kids[n - 1]].lo = cur;
+        e.nodes[kids[n - 1]].hi = 1.0;
+
+        // Expand the tiny child so we also verify descendant integrity.
+        e.expand(kids[1]);
+
+        let mut target = vec![0.0; n + 1];
+        target[1] = 0.50018;
+        target[2] = 0.50028;
+        let mut cur = 0.50028;
+        let step = (1.0 - cur) / (n - 2) as f64;
+        for t in target.iter_mut().take(n).skip(3) {
+            cur += step;
+            *t = cur;
+        }
+        target[n] = 1.0;
+        e.nodes[ROOT].anim_target = Some(target.into());
+
+        // Step with a blend that hits the exact partial-snap boundary.
+        let dt = (e.params.upgrade_anim_secs / 3.0) * 2.0f64.ln();
+        for _ in 0..20 {
+            e.animate_partitions(dt);
+            let tiny = &e.nodes[kids[1]];
+            assert!(
+                tiny.lo.is_finite() && tiny.hi.is_finite() && tiny.hi > tiny.lo,
+                "tiny child must never collapse or become NaN: [{}, {}]",
+                tiny.lo,
+                tiny.hi
+            );
+            for &gc in &e.nodes[kids[1]].children {
+                let g = &e.nodes[gc];
+                assert!(
+                    g.lo.is_finite() && g.hi.is_finite() && g.hi > g.lo,
+                    "descendant must remain finite and positive width: [{}, {}]",
+                    g.lo,
+                    g.hi
+                );
+            }
+        }
+        assert!(!e.is_animating(), "animation should converge and clear");
+    }
+
+    #[test]
+    fn remap_subtree_handles_degenerate_zero_width_without_nan() {
+        let mut e = engine();
+        e.expand(ROOT);
+        let child = e.nodes[ROOT].children[0];
+        e.expand(child);
+        e.remap_subtree(child, 0.5, 0.5, 0.5, 0.6);
+        assert!(e.nodes[child].lo.is_finite() && e.nodes[child].hi.is_finite());
+        assert_eq!((e.nodes[child].lo, e.nodes[child].hi), (0.5, 0.6));
+        assert!(
+            !e.nodes[child].expanded,
+            "collapsed children are evicted for clean re-expansion"
+        );
     }
 }

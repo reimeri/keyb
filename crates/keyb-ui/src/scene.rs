@@ -74,13 +74,18 @@ pub(crate) fn ribbon_control_at(lw: f64, point: Point) -> Option<RibbonControl> 
     }
 }
 
-fn ribbon_text_rect(lw: f64) -> Rect {
-    Rect::new(
-        RIBBON_TEXT_X,
-        0.0,
-        (close_button_rect(lw).x0 - 2.0).max(RIBBON_TEXT_X),
-        RIBBON_H,
-    )
+fn context_chip_rect(lw: f64, width: f64) -> Option<Rect> {
+    let x1 = close_button_rect(lw).x0 - 8.0;
+    let x0 = x1 - width;
+    // Never overlap the left-side toolbar controls on narrow columns.
+    (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 12.0, x1, 40.0))
+}
+
+fn ribbon_text_rect(lw: f64, chip_x0: Option<f64>) -> Rect {
+    let right = chip_x0
+        .map_or(close_button_rect(lw).x0 - 2.0, |x0| x0 - 6.0)
+        .max(RIBBON_TEXT_X);
+    Rect::new(RIBBON_TEXT_X, 0.0, right, RIBBON_H)
 }
 
 /// Extra gap (px) reserved between a box's label glyph and its nearest child's
@@ -137,12 +142,21 @@ pub(crate) struct RibbonCache {
     pending_glyphs: Vec<Glyph>,
     /// Hit rect of the ctx chip, refreshed every frame (`None` = no chip).
     chip_rect: Option<Rect>,
-    /// Sanitized + wrapped panel lines, keyed by inputs so an open panel
-    /// costs nothing per frame.
-    panel_key: (String, usize, usize),
+    /// Sanitized, wrapped, and laid-out panel lines, keyed by inputs so an
+    /// open panel does no string cloning or glyph shaping per frame.
+    panel_body: String,
+    panel_max_chars: usize,
+    panel_max_lines: usize,
     panel_lines: Vec<String>,
+    panel_glyphs: Vec<Vec<Glyph>>,
     /// has_glyph answers mean font parses; memoize per character.
     glyph_cache: HashMap<char, bool>,
+}
+
+impl RibbonCache {
+    pub(crate) fn clear_chip(&mut self) {
+        self.chip_rect = None;
+    }
 }
 
 /// Characters the preview can show: newline splits lines, other control
@@ -233,6 +247,23 @@ fn box_left_edges(boxes: &[(usize, usize, f64, f64, bool)], lw: f64) -> Vec<f64>
     x0s
 }
 
+/// Vertical baseline for a box label: centered in the box, pulled into the
+/// visible canvas when a tall box extends off-screen, yet never pushed outside
+/// the box's own `[y0, y1]` bounds.
+fn box_label_baseline(y0: f64, y1: f64, font_px: f64, canvas_top: f64, canvas_bottom: f64) -> f64 {
+    let centered = (y0 + y1) / 2.0 + font_px * 0.35;
+    let top_pad = font_px * 0.80 + 4.0;
+    let bot_pad = font_px * 0.30 + 4.0;
+    let box_min = y0 + top_pad;
+    let box_max = y1 - bot_pad;
+    if box_min >= box_max {
+        return centered;
+    }
+    let view_min = canvas_top + top_pad;
+    let view_max = (canvas_bottom - bot_pad).max(view_min);
+    centered.clamp(view_min, view_max).clamp(box_min, box_max)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     scene: &mut Scene,
@@ -276,9 +307,7 @@ pub fn build(
             let text = box_label_text(b.group, b.label, fonts);
             let font_px = (h * 0.55).clamp(13.0, 64.0) as f32;
             let (glyphs, adv) = fonts.layout(&text, font_px);
-            let baseline = (y0 + y1) / 2.0 + font_px as f64 * 0.35;
-            // Keep the label readable while the box edge is off-screen.
-            let baseline = baseline.clamp(RIBBON_H + font_px as f64, lh - 6.0);
+            let baseline = box_label_baseline(y0, y1, font_px as f64, RIBBON_H, lh);
             (adv as f64, Some((glyphs, font_px, baseline)))
         } else {
             (0.0, None)
@@ -390,12 +419,23 @@ pub fn build(
         None,
         &Rect::new(0.0, 0.0, lw, RIBBON_H),
     );
+    // Compute the context chip rect first so ribbon text clips cleanly before
+    // it and never paints behind it.
+    let chip_px = 15.0f32;
+    let chip_draw = ctx_view.chip.and_then(|chars| {
+        let label = format!("ctx {chars}");
+        let (glyphs, adv) = fonts.layout(&label, chip_px);
+        let rect = context_chip_rect(lw, adv as f64 + 16.0)?;
+        Some((rect, glyphs))
+    });
+    ribbon.chip_rect = chip_draw.as_ref().map(|(rect, _)| *rect);
+
     let font_px = 26.0f32;
     // Pending preview: text under the crosshair that will commit if the user
     // keeps steering here — shown dim past the caret so letters appear the
     // instant they are steered over, not only after the commit debounce.
     let pending: String = engine.pending_text().chars().take(24).collect();
-    let text_clip = ribbon_text_rect(lw);
+    let text_clip = ribbon_text_rect(lw, ribbon.chip_rect.map(|r| r.x0));
     let max_chars = (text_clip.width() / (font_px as f64 * 0.6)).max(4.0) as usize;
     let budget = max_chars.saturating_sub(pending.chars().count()).max(4);
     let shown = engine.committed_tail_text(budget).replace(' ', "\u{2423}");
@@ -588,19 +628,10 @@ pub fn build(
         .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
         .draw(Fill::NonZero, glyphs.into_iter());
 
-    // Context chip (SPEC §6.8): while a captured block is active, show its
-    // size left of Close — lit while the preview panel is up. The rect is
-    // cached so the frontends can hit-test clicks (left: pin the preview
-    // open, right: clear the block).
-    ribbon.chip_rect = None;
-    if let Some(chars) = ctx_view.chip {
-        let chip_px = 15.0f32;
-        let label = format!("ctx {chars}");
-        let (glyphs, adv) = fonts.layout(&label, chip_px);
-        let w = adv as f64 + 16.0;
-        let x1 = close_button_rect(lw).x0 - 8.0;
-        let rect = Rect::new(x1 - w, 12.0, x1, 40.0);
-        ribbon.chip_rect = Some(rect);
+    // Context chip (SPEC §6.8): while a captured block is active and fits
+    // without overlapping left controls, show its size left of Close — lit
+    // while the preview panel is up.
+    if let Some((rect, glyphs)) = chip_draw {
         let lit = ctx_view.panel.is_some();
         scene.fill(
             Fill::NonZero,
@@ -633,8 +664,10 @@ pub fn build(
         let avail_h = (lh * 0.65 - RIBBON_H - 16.0).max(80.0);
         let max_lines = ((avail_h - 34.0) / line_h).clamp(4.0, 24.0) as usize;
 
-        let key = (panel.body.to_string(), max_chars, max_lines);
-        if ribbon.panel_key != key {
+        if ribbon.panel_body != panel.body
+            || ribbon.panel_max_chars != max_chars
+            || ribbon.panel_max_lines != max_lines
+        {
             let sanitized = sanitize_panel_text(panel.body, |c| {
                 *ribbon
                     .glyph_cache
@@ -642,7 +675,15 @@ pub fn build(
                     .or_insert_with(|| fonts.has_glyph(c))
             });
             ribbon.panel_lines = wrap_panel_text(&sanitized, max_chars, max_lines);
-            ribbon.panel_key = key;
+            ribbon.panel_glyphs = ribbon
+                .panel_lines
+                .iter()
+                .map(|line| fonts.layout(line, panel_px).0)
+                .collect();
+            ribbon.panel_body.clear();
+            ribbon.panel_body.push_str(panel.body);
+            ribbon.panel_max_chars = max_chars;
+            ribbon.panel_max_lines = max_lines;
         }
 
         let panel_top = RIBBON_H + 8.0;
@@ -674,8 +715,7 @@ pub fn build(
             })
             .draw(Fill::NonZero, title_glyphs.into_iter());
 
-        for (row, line) in ribbon.panel_lines.iter().enumerate() {
-            let (glyphs, _) = fonts.layout(line, panel_px);
+        for (row, glyphs) in ribbon.panel_glyphs.iter().enumerate() {
             scene
                 .draw_glyphs(&fonts.font)
                 .font_size(panel_px)
@@ -686,7 +726,7 @@ pub fn build(
                     )),
                 )
                 .brush(Color::from_rgb8(0xB8, 0xBC, 0xC8))
-                .draw(Fill::NonZero, glyphs.into_iter());
+                .draw(Fill::NonZero, glyphs.iter().copied());
         }
     }
 
@@ -722,7 +762,12 @@ pub fn build_handle(scene: &mut Scene, fonts: &FontAssets, lw: f64, lh: f64, sca
         &Rect::new(0.0, 0.0, lw, lh),
     );
     let font_px = (lw * 0.7) as f32;
-    let (glyphs, adv) = fonts.layout("\u{2039}", font_px); // ‹
+    let handle_label = if fonts.has_glyph('\u{2039}') {
+        "\u{2039}" // ‹
+    } else {
+        "<"
+    };
+    let (glyphs, adv) = fonts.layout(handle_label, font_px);
     scene
         .draw_glyphs(&fonts.font)
         .font_size(font_px)
@@ -754,7 +799,7 @@ fn box_label_text(group: Option<GroupColor>, ch: char, fonts: &FontAssets) -> St
 /// crosshair path are lifted slightly so the pending text reads on canvas.
 fn box_color(sym: u8, depth: usize, on_path: bool) -> Color {
     let hue = (sym as f64 * 137.508) % 360.0;
-    let (s, mut l) = if depth % 2 == 0 {
+    let (s, mut l) = if depth.is_multiple_of(2) {
         (0.42, 0.30)
     } else {
         (0.40, 0.38)
@@ -776,7 +821,7 @@ fn group_color(group: GroupColor, depth: usize, on_path: bool) -> Color {
         GroupColor::Symbols => 315.0,  // magenta
     };
     let s = 0.68;
-    let mut l = if depth % 2 == 0 { 0.44 } else { 0.50 };
+    let mut l = if depth.is_multiple_of(2) { 0.44 } else { 0.50 };
     if on_path {
         l += 0.07;
     }
@@ -806,10 +851,10 @@ fn hsl(h: f64, s: f64, l: f64) -> Color {
 #[cfg(test)]
 mod tests {
     use super::{
-        box_left_edges, capture_button_rect, close_button_rect, collapse_button_rect,
-        context_chip_hit, copy_button_rect, reset_button_rect, ribbon_control_at, ribbon_text_rect,
-        sanitize_panel_text, wrap_panel_text, RibbonCache, RibbonControl, LABEL_PAD, MIN_CANVAS_W,
-        RIBBON_TEXT_X,
+        box_label_baseline, box_left_edges, capture_button_rect, close_button_rect,
+        collapse_button_rect, context_chip_hit, context_chip_rect, copy_button_rect,
+        reset_button_rect, ribbon_control_at, ribbon_text_rect, sanitize_panel_text,
+        wrap_panel_text, RibbonCache, RibbonControl, LABEL_PAD, MIN_CANVAS_W, RIBBON_TEXT_X,
     };
     use crate::RIBBON_H;
     use vello::kurbo::Point;
@@ -843,8 +888,17 @@ mod tests {
             "left controls do not overlap ribbon text"
         );
         assert!(
-            ribbon_text_rect(LW).x1 <= close_button_rect(LW).x0,
+            ribbon_text_rect(LW, None).x1 <= close_button_rect(LW).x0,
             "ribbon text is clipped before close"
+        );
+        let chip = context_chip_rect(LW, 64.0).expect("chip fits on default column");
+        assert!(
+            ribbon_text_rect(LW, Some(chip.x0)).x1 <= chip.x0,
+            "ribbon text is clipped before the ctx chip"
+        );
+        assert!(
+            context_chip_rect(MIN_CANVAS_W, 64.0).is_none(),
+            "chip hides rather than overlapping left controls on narrow columns"
         );
     }
 
@@ -957,5 +1011,53 @@ mod tests {
         for &e in &x0 {
             assert!(e >= LW * 0.02 - 1e-9);
         }
+    }
+
+    #[test]
+    fn box_label_stays_inside_container_at_viewport_edges() {
+        let top = RIBBON_H;
+        let bottom = 800.0;
+        let font_px = 64.0;
+        let top_pad = font_px * 0.80 + 4.0;
+        let bot_pad = font_px * 0.30 + 4.0;
+
+        // Box scrolled mostly off the top edge: label must never drop below y1.
+        let (y0, y1) = (-100.0, top + 44.0);
+        let b = box_label_baseline(y0, y1, font_px, top, bottom);
+        assert!(
+            b + font_px * 0.30 <= y1,
+            "top-clipped label baseline {b} overflowed box bottom {y1}"
+        );
+        assert!(
+            b - font_px * 0.80 >= y0,
+            "top-clipped label baseline {b} overflowed box top {y0}"
+        );
+
+        // Box just peeking in at the bottom edge: label must never rise above y0.
+        let (y0, y1) = (bottom - 35.0, bottom + 165.0);
+        let b = box_label_baseline(y0, y1, font_px, top, bottom);
+        assert!(
+            b - font_px * 0.80 >= y0,
+            "bottom-clipped label baseline {b} overflowed box top {y0}"
+        );
+        assert!(
+            b + font_px * 0.30 <= y1,
+            "bottom-clipped label baseline {b} overflowed box bottom {y1}"
+        );
+
+        // Tall box extending off top with plenty of visible room stays sticky below ribbon.
+        let (y0, y1) = (-400.0, 300.0);
+        let b = box_label_baseline(y0, y1, font_px, top, bottom);
+        assert!((b - (top + top_pad)).abs() < 1e-6);
+
+        // Tall box extending off bottom with plenty of visible room stays sticky above bottom.
+        let (y0, y1) = (500.0, 1200.0);
+        let b = box_label_baseline(y0, y1, font_px, top, bottom);
+        assert!((b - (bottom - bot_pad)).abs() < 1e-6);
+
+        // Small box near the ribbon stays centered instead of being pushed out.
+        let (y0, y1) = (top - 5.0, top + 15.0);
+        let b = box_label_baseline(y0, y1, 13.0, top, bottom);
+        assert!((b - ((y0 + y1) / 2.0 + 13.0 * 0.35)).abs() < 1e-6);
     }
 }

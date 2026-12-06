@@ -8,6 +8,7 @@
 //! animating it.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use winit::application::ApplicationHandler;
@@ -19,6 +20,10 @@ use winit::window::{Window, WindowId};
 
 use crate::scene::{context_chip_hit, ribbon_control_at, RibbonControl, MIN_CANVAS_W};
 use crate::{osk_width, Core, Gpu, HANDLE_H, HANDLE_W, RIBBON_H};
+
+/// Idle poll interval while expanded and disengaged so async LM upgrades and
+/// transient previews still land without spinning at 100% CPU/GPU.
+const IDLE_POLL: Duration = Duration::from_millis(50);
 
 struct RenderState {
     surface: vello::util::RenderSurface<'static>,
@@ -64,6 +69,10 @@ struct App {
     osk: bool,
     /// Expanded bounds saved before shrinking the X11 dock to its handle.
     expanded_bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    /// Immediate redraw pending from input/resize/visibility changes.
+    dirty: bool,
+    /// Next idle wakeup while expanded and disengaged.
+    idle_poll_at: Option<Instant>,
 }
 
 impl App {
@@ -75,6 +84,7 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
+        self.dirty = false;
         let scale = state.window.scale_factor();
         self.core
             .tick(size.width as f64 / scale, size.height as f64 / scale, scale);
@@ -84,6 +94,13 @@ impl App {
             size.width,
             size.height,
         )?;
+        if self.core.needs_continuous_redraw() {
+            self.idle_poll_at = None;
+        } else if self.core.visible {
+            self.idle_poll_at = Some(Instant::now() + IDLE_POLL);
+        } else {
+            self.idle_poll_at = None;
+        }
         Ok(())
     }
 
@@ -105,6 +122,7 @@ impl App {
             .ensure_renderer(surface.dev_id, surface.format)
             .context("initialize renderer")?;
         self.state = Some(RenderState { surface, window });
+        self.dirty = true;
         Ok(())
     }
 
@@ -143,6 +161,11 @@ impl App {
         }
         self.core.visible = visible;
         self.core.engaged = false;
+        if !visible {
+            self.core.ribbon.clear_chip();
+            self.idle_poll_at = None;
+        }
+        self.dirty = true;
     }
 
     /// Left-button press: activate a ribbon control / edge handle, otherwise
@@ -156,25 +179,34 @@ impl App {
             self.set_visible(true);
         } else if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
             self.core.toggle_context_preview();
+            self.dirty = true;
         } else {
             match ribbon_control_at(lw, vello::kurbo::Point::new(cx, cy)) {
                 Some(RibbonControl::Collapse) => self.set_visible(false),
-                Some(RibbonControl::Reset) => self.core.reset(),
+                Some(RibbonControl::Reset) => {
+                    self.core.reset();
+                    self.dirty = true;
+                }
                 Some(RibbonControl::Copy) => {
                     self.core.engaged = false;
                     if let Err(error) = self.core.copy_committed_text() {
                         eprintln!("keyb: could not copy text: {error:#}");
                     }
+                    self.dirty = true;
                 }
                 Some(RibbonControl::CaptureContext) => {
                     self.core.engaged = false;
                     self.core.capture_context();
+                    self.dirty = true;
                 }
                 Some(RibbonControl::Close) => {
                     self.core.engaged = false;
                     event_loop.exit();
                 }
-                None => self.core.engaged = true,
+                None => {
+                    self.core.engaged = true;
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -182,9 +214,13 @@ impl App {
     /// Right-button press: clears the context block when the ctx chip is hit
     /// (SPEC §6.8); anywhere else it does nothing.
     fn right_press(&mut self) {
+        if !self.core.visible {
+            return;
+        }
         let (cx, cy) = self.core.cursor;
         if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
             self.core.clear_context();
+            self.dirty = true;
         }
     }
 
@@ -256,6 +292,7 @@ impl ApplicationHandler for App {
                         size.width.max(1),
                         size.height.max(1),
                     );
+                    self.dirty = true;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -267,35 +304,44 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => {
                 // No pointer capture yet: a drag that escapes the window
                 // would otherwise stay engaged forever.
-                self.core.engaged = false;
+                if self.core.engaged {
+                    self.core.engaged = false;
+                    self.dirty = true;
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => match button {
                 MouseButton::Left => {
                     if state == ElementState::Pressed {
                         self.press(event_loop);
-                    } else {
+                    } else if self.core.engaged {
                         self.core.engaged = false;
+                        self.dirty = true;
                     }
                 }
                 MouseButton::Right if state == ElementState::Pressed => self.right_press(),
                 _ => {}
             },
             WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
-                };
-                self.core.adjust_speed(0.25 * lines);
+                if self.core.visible {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as f64,
+                        MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
+                    };
+                    self.core.adjust_speed(0.25 * lines);
+                    self.dirty = true;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => event_loop.exit(),
-                        Key::Character(ref c) if c == "+" || c == "=" => {
+                        Key::Character(ref c) if (c == "+" || c == "=") && self.core.visible => {
                             self.core.adjust_speed(0.5);
+                            self.dirty = true;
                         }
-                        Key::Character(ref c) if c == "-" => {
+                        Key::Character(ref c) if c == "-" && self.core.visible => {
                             self.core.adjust_speed(-0.5);
+                            self.dirty = true;
                         }
                         _ => {}
                     }
@@ -304,19 +350,28 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if let Err(error) = self.frame() {
                     self.fail(event_loop, error);
-                    return;
-                }
-                if let Some(state) = &self.state {
-                    state.window.request_redraw();
                 }
             }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &self.state {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        if self.dirty || self.core.needs_continuous_redraw() {
+            event_loop.set_control_flow(ControlFlow::Poll);
             state.window.request_redraw();
+        } else if let Some(deadline) = self.idle_poll_at {
+            if Instant::now() >= deadline {
+                event_loop.set_control_flow(ControlFlow::Poll);
+                state.window.request_redraw();
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -337,7 +392,7 @@ pub fn run(core: Core, osk: bool) -> Result<()> {
     } else {
         EventLoop::new()?
     };
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
         core,
         gpu: Gpu::new(),
@@ -345,6 +400,8 @@ pub fn run(core: Core, osk: bool) -> Result<()> {
         error: None,
         osk,
         expanded_bounds: None,
+        dirty: true,
+        idle_poll_at: None,
     };
     event_loop.run_app(&mut app)?;
     match app.error {

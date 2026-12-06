@@ -65,12 +65,17 @@ pub struct ContextState {
 /// Receives committed-text changes once per frame, on the UI thread.
 pub type TextSink = Box<dyn FnMut(TextEvent)>;
 
-/// Width of the OSK column in logical px. `KEYB_WIDTH` (absolute px) wins;
-/// otherwise 1/3 of the output width when known, falling back to `OSK_W`.
-pub(crate) fn osk_width(output_w: Option<u32>) -> u32 {
+/// Parse `KEYB_WIDTH` if set to a valid logical pixel width.
+pub(crate) fn parsed_keyb_width() -> Option<u32> {
     std::env::var("KEYB_WIDTH")
         .ok()
         .and_then(|s| s.parse().ok())
+}
+
+/// Width of the OSK column in logical px. `KEYB_WIDTH` (absolute px) wins;
+/// otherwise 1/3 of the output width when known, falling back to `OSK_W`.
+pub(crate) fn osk_width(output_w: Option<u32>) -> u32 {
+    parsed_keyb_width()
         .or_else(|| output_w.map(|w| w / 3))
         .unwrap_or(OSK_W)
         .clamp(240, 3000)
@@ -119,14 +124,13 @@ impl Core {
     }
 
     pub fn adjust_speed(&mut self, delta: f64) {
-        // Under auto speed control the governor re-derives `speed_bits` every
-        // frame, so a nudge must move its cap or it would be overridden on
-        // the next step.
-        if self.engine.params.adaptive_speed {
-            self.engine.params.max_bits_per_sec =
-                (self.engine.params.max_bits_per_sec + delta).clamp(1.0, 10.0);
-        }
-        self.engine.speed_bits = (self.engine.speed_bits + delta).clamp(1.0, 10.0);
+        adjust_engine_speed(&mut self.engine, delta);
+    }
+
+    /// Whether the UI should drive continuous vsync-paced redraws (active
+    /// steering or in-flight partition animations).
+    pub(crate) fn needs_continuous_redraw(&self) -> bool {
+        self.visible && (self.engaged || self.engine.is_animating())
     }
 
     /// Reset the engine to its start state and drop any in-progress steering.
@@ -251,6 +255,7 @@ impl Core {
         self.scene.reset();
         if !self.visible {
             // Frozen: no engine step, no commits — just the collapsed handle.
+            self.ribbon.clear_chip();
             scene::build_handle(&mut self.scene, &self.fonts, lw, lh, scale);
             return;
         }
@@ -273,6 +278,21 @@ impl Core {
             self.cursor,
             ctx_view,
         );
+    }
+}
+
+/// Adjust the engine's speed (and adaptive speed cap when auto speed control
+/// is enabled). Keeps `max_bits_per_sec >= min_bits_per_sec` so jitter cuts
+/// never speed the user up above the cap.
+fn adjust_engine_speed(engine: &mut Engine, delta: f64) {
+    if engine.params.adaptive_speed {
+        let floor = engine.params.min_bits_per_sec.clamp(1.0, 10.0);
+        engine.params.max_bits_per_sec =
+            (engine.params.max_bits_per_sec + delta).clamp(floor, 10.0);
+        engine.speed_bits =
+            (engine.speed_bits + delta).clamp(floor, engine.params.max_bits_per_sec);
+    } else {
+        engine.speed_bits = (engine.speed_bits + delta).clamp(1.0, 10.0);
     }
 }
 
@@ -346,21 +366,35 @@ fn read_selection_text(cb: &mut arboard::Clipboard) -> Result<String> {
     Ok(text)
 }
 
+fn context_dump_path(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    xdg.map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })
+        .map(|d| d.join("keyb/last_context.txt"))
+}
+
 /// Debug/verification dump of the exact bytes promised to the model:
 /// `$XDG_STATE_HOME/keyb/last_context.txt` (SPEC §6.8). A few KB written on
 /// a deliberate click — infrequent enough to stay on the UI thread.
 fn dump_context(text: &str) {
-    let dir = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
-        })
-        .map(|d| d.join("keyb"));
-    let Some(dir) = dir else { return };
-    if std::fs::create_dir_all(&dir).is_err() {
+    let Some(path) =
+        context_dump_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+    else {
         return;
+    };
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
     }
-    let _ = std::fs::write(dir.join("last_context.txt"), text);
+    let _ = std::fs::write(path, text);
 }
 
 /// One vello render context + per-device renderers, shared by frontends.
@@ -477,8 +511,52 @@ impl Gpu {
 
 #[cfg(test)]
 mod context_tests {
-    use super::{cap_tail, context_view, ContextState, CONTEXT_MAX_BYTES};
+    use super::{cap_tail, context_dump_path, context_view, ContextState, CONTEXT_MAX_BYTES};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn context_dump_path_ignores_empty_and_relative_xdg_dirs() {
+        let path = |xdg: Option<&str>, home: Option<&str>| {
+            context_dump_path(xdg.map(OsString::from), home.map(OsString::from))
+        };
+        assert_eq!(
+            path(Some("/state"), Some("/home/u")),
+            Some(PathBuf::from("/state/keyb/last_context.txt"))
+        );
+        for xdg in [None, Some(""), Some("rel")] {
+            assert_eq!(
+                path(xdg, Some("/home/u")),
+                Some(PathBuf::from("/home/u/.local/state/keyb/last_context.txt"))
+            );
+        }
+        assert_eq!(path(Some(""), Some("rel")), None);
+        assert_eq!(path(None, None), None);
+    }
+
+    #[test]
+    fn adaptive_speed_adjustment_never_drops_cap_below_floor() {
+        let alphabet = keyb_core::Alphabet::english_v1();
+        let n = alphabet.len();
+        let params = keyb_core::EngineParams {
+            adaptive_speed: true,
+            ..Default::default()
+        };
+        let mut engine =
+            keyb_core::Engine::new(alphabet, Box::new(keyb_core::lm::UniformModel(n)), params);
+        super::adjust_engine_speed(&mut engine, -10.0);
+        assert!(
+            engine.params.max_bits_per_sec >= engine.params.min_bits_per_sec,
+            "cap {} fell below floor {}",
+            engine.params.max_bits_per_sec,
+            engine.params.min_bits_per_sec
+        );
+        assert!(
+            engine.speed_bits >= engine.params.min_bits_per_sec
+                && engine.speed_bits <= engine.params.max_bits_per_sec
+        );
+    }
 
     #[test]
     fn cap_tail_keeps_recent_bytes_on_a_char_boundary() {

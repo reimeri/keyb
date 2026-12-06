@@ -49,6 +49,7 @@ fn ensure_model(
     let lock_path = suffixed_path(path, ".download.lock");
     let lock = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -133,6 +134,12 @@ fn download_once(
         .map_err(|error| anyhow!("GET {}: {error}", artifact.url))?;
 
     let append = offset > 0 && response.status() == 206;
+    if append && !content_range_matches(response.header("Content-Range"), offset, artifact.size) {
+        bail!(
+            "unexpected Content-Range {:?} while resuming at byte {offset}",
+            response.header("Content-Range")
+        );
+    }
     if offset > 0 && !append {
         // Some servers ignore Range. Restart safely using the full response.
         offset = 0;
@@ -148,7 +155,7 @@ fn download_once(
     let mut input = response.into_reader();
     let mut downloaded = offset;
     let mut buffer = [0_u8; 64 * 1024];
-    let mut last_report = Instant::now() - Duration::from_secs(2);
+    let mut last_report: Option<Instant> = None;
 
     loop {
         let read = input.read(&mut buffer).context("read model response")?;
@@ -162,9 +169,9 @@ fn download_once(
         output
             .write_all(&buffer[..read])
             .context("write partial model")?;
-        if progress && last_report.elapsed() >= Duration::from_secs(1) {
+        if progress && last_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             report_progress(downloaded, artifact.size);
-            last_report = Instant::now();
+            last_report = Some(Instant::now());
         }
     }
     output.flush().context("flush partial model")?;
@@ -179,6 +186,21 @@ fn download_once(
         report_progress(downloaded, artifact.size);
     }
     Ok(())
+}
+
+fn content_range_matches(header: Option<&str>, offset: u64, expected_size: u64) -> bool {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes ")) else {
+        return false;
+    };
+    let Some((range, total)) = spec.split_once('/') else {
+        return false;
+    };
+    let Some((start, _end)) = range.split_once('-') else {
+        return false;
+    };
+    let start_ok = start.parse::<u64>().ok() == Some(offset);
+    let total_ok = total == "*" || total.parse::<u64>().ok() == Some(expected_size);
+    start_ok && total_ok
 }
 
 fn verify_partial(path: &Path, artifact: Artifact<'_>) -> Result<()> {
@@ -483,5 +505,15 @@ mod tests {
         }
         assert_eq!(fs::read(path.as_ref()).unwrap(), body);
         assert_eq!(server.finish(), vec![None]);
+    }
+
+    #[test]
+    fn content_range_validation_accepts_matching_and_rejects_mismatched_ranges() {
+        assert!(content_range_matches(Some("bytes 7-99/100"), 7, 100));
+        assert!(content_range_matches(Some("bytes 7-99/*"), 7, 100));
+        assert!(!content_range_matches(None, 7, 100));
+        assert!(!content_range_matches(Some("bytes 0-99/100"), 7, 100));
+        assert!(!content_range_matches(Some("bytes 7-99/101"), 7, 100));
+        assert!(!content_range_matches(Some("items 7-99/100"), 7, 100));
     }
 }

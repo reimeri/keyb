@@ -379,6 +379,10 @@ impl Injector for WaylandInjector {
         self.pump()?; // refresh im_active before choosing a path
         if self.im_usable() {
             self.settle_im()?;
+        }
+        // Re-check after settle_im(): the compositor may have sent Deactivate
+        // or Unavailable while settling.
+        if self.im_usable() {
             let im = self.im.as_ref().expect("im_usable checked");
             im.commit_string(text.to_string());
             im.commit(self.state.im_serial);
@@ -397,12 +401,14 @@ impl Injector for WaylandInjector {
         // even after reporting surrounding text, and its commit serial can
         // go stale mid-flight, while a key tap is never discarded. IM
         // deletion remains only for compositors without virtual-keyboard-v1.
+        if self.vk.is_none() && self.im_usable() {
+            self.settle_im()?;
+        }
         if self.vk.is_some() || !self.im_usable() {
             for _ in text.chars() {
                 self.tap('\u{8}')?;
             }
         } else {
-            self.settle_im()?;
             let im = self.im.as_ref().expect("im_usable checked");
             im.delete_surrounding_text(text.len() as u32, 0);
             im.commit(self.state.im_serial);

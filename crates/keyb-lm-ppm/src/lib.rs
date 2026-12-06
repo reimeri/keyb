@@ -89,14 +89,14 @@ impl LanguageModel for PpmModel {
             }
             let denom = c.total as f64 + self.alpha;
             let escape = ((self.alpha + self.beta * c.distinct as f64) / denom).clamp(0.0, 1.0);
-            for s in 0..n {
-                let cnt = c.counts[s] as f64;
+            for (p_s, &raw_cnt) in p.iter_mut().zip(&c.counts) {
+                let cnt = raw_cnt as f64;
                 let direct = if cnt > 0.0 {
                     (cnt - self.beta).max(0.0) / denom
                 } else {
                     0.0
                 };
-                p[s] = direct + escape * p[s];
+                *p_s = direct + escape * *p_s;
             }
         }
         // Floor + renormalize: every symbol must stay reachable.

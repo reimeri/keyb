@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -179,14 +180,14 @@ impl UserModel {
             }
             let denom = total + ALPHA;
             let escape = ((ALPHA + BETA * c.distinct as f64) / denom).clamp(0.0, 1.0);
-            for s in 0..n {
-                let cnt = c.counts[s] as f64 * f;
+            for (p_s, &raw_cnt) in p.iter_mut().zip(&c.counts) {
+                let cnt = raw_cnt as f64 * f;
                 let direct = if cnt > 0.0 {
                     (cnt - BETA).max(0.0) / denom
                 } else {
                     0.0
                 };
-                p[s] = direct + escape * p[s];
+                *p_s = direct + escape * *p_s;
             }
             // Weight comes only from *contextual* (order ≥ 1) evidence: the
             // order-0 unigram still shapes backoff above, but on its own must
@@ -279,6 +280,12 @@ impl UserModel {
         let order = b1[0] as usize;
         let half_life_secs = read_u64(&mut r)?;
         let n_contexts = read_u32(&mut r)? as usize;
+        // Minimum serialized size per context is key_len(2) + last_used(8) + n_pairs(2).
+        // Rejecting impossible counts before allocating prevents OOM on corrupt headers.
+        const MIN_CONTEXT_BYTES: usize = 2 + 8 + 2;
+        if n_contexts > r.len() / MIN_CONTEXT_BYTES {
+            return None;
+        }
         let mut contexts = HashMap::with_capacity(n_contexts);
         for _ in 0..n_contexts {
             let key_len = read_u16(&mut r)? as usize;
@@ -289,21 +296,29 @@ impl UserModel {
             r.read_exact(&mut key).ok()?;
             let last_used = read_u64(&mut r)?;
             let n_pairs = read_u16(&mut r)? as usize;
+            if n_pairs > n_sym {
+                return None;
+            }
             let mut counts = vec![0.0f32; n_sym];
+            let mut seen = vec![false; n_sym];
             let mut total = 0.0;
             let mut distinct = 0;
             for _ in 0..n_pairs {
                 r.read_exact(&mut b1).ok()?;
                 let s = b1[0] as usize;
                 let c = read_f32(&mut r)?;
-                if s >= n_sym {
+                if s >= n_sym || seen[s] || !c.is_finite() || c < 0.0 {
                     return None;
                 }
+                seen[s] = true;
                 counts[s] = c;
                 if c >= SYM_EPS {
                     total += c;
                     distinct += 1;
                 }
+            }
+            if !total.is_finite() {
+                return None;
             }
             contexts.insert(
                 key.into_boxed_slice(),
@@ -364,16 +379,29 @@ impl UserModel {
 /// parent dirs. `sync_all` dominates and scales with the filesystem, not the
 /// payload; callers on a latency budget run this off-thread.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let write_result = (|| -> io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn read_u16(r: &mut &[u8]) -> Option<u16> {
@@ -879,5 +907,52 @@ mod tests {
         let mut bad = buf.clone();
         bad[0] = b'X';
         assert!(UserModel::parse(&bad, N).is_none());
+
+        // Huge n_contexts in a short file → rejected cleanly without OOM.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(UserModel::MAGIC);
+        huge.push(UserModel::VERSION);
+        huge.extend_from_slice(&(N as u32).to_le_bytes());
+        huge.push(4);
+        huge.extend_from_slice(&HL.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(UserModel::parse(&huge, N).is_none());
+
+        // Non-finite or negative counts → rejected.
+        for bad_count in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let mut corrupt = Vec::new();
+            corrupt.extend_from_slice(UserModel::MAGIC);
+            corrupt.push(UserModel::VERSION);
+            corrupt.extend_from_slice(&(N as u32).to_le_bytes());
+            corrupt.push(4);
+            corrupt.extend_from_slice(&HL.to_le_bytes());
+            corrupt.extend_from_slice(&1u32.to_le_bytes()); // 1 context
+            corrupt.extend_from_slice(&0u16.to_le_bytes()); // empty key
+            corrupt.extend_from_slice(&0u64.to_le_bytes()); // last_used
+            corrupt.extend_from_slice(&1u16.to_le_bytes()); // 1 pair
+            corrupt.push(0); // sym 0
+            corrupt.extend_from_slice(&bad_count.to_le_bytes());
+            assert!(
+                UserModel::parse(&corrupt, N).is_none(),
+                "count {bad_count} must be rejected"
+            );
+        }
+
+        // Duplicate symbol index in one context → rejected.
+        let mut dup = Vec::new();
+        dup.extend_from_slice(UserModel::MAGIC);
+        dup.push(UserModel::VERSION);
+        dup.extend_from_slice(&(N as u32).to_le_bytes());
+        dup.push(4);
+        dup.extend_from_slice(&HL.to_le_bytes());
+        dup.extend_from_slice(&1u32.to_le_bytes());
+        dup.extend_from_slice(&0u16.to_le_bytes());
+        dup.extend_from_slice(&0u64.to_le_bytes());
+        dup.extend_from_slice(&2u16.to_le_bytes());
+        dup.push(3);
+        dup.extend_from_slice(&1.0f32.to_le_bytes());
+        dup.push(3);
+        dup.extend_from_slice(&2.0f32.to_le_bytes());
+        assert!(UserModel::parse(&dup, N).is_none());
     }
 }

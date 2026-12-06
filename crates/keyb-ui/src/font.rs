@@ -4,6 +4,8 @@
 //! left-to-right characters, so charmap lookup + advances is enough — full
 //! shaping (parley) arrives with richer text in later milestones.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::MetadataProvider;
@@ -12,7 +14,6 @@ use vello::Glyph;
 
 pub struct FontAssets {
     pub font: Font,
-    data: Vec<u8>,
 }
 
 const FALLBACK_PATHS: &[&str] = &[
@@ -35,12 +36,16 @@ impl FontAssets {
             .context("no usable sans font found (tried fc-match and known paths)")?;
         let data =
             std::fs::read(&path).with_context(|| format!("reading font {}", path.display()))?;
-        let font = Font::new(Blob::new(std::sync::Arc::new(data.clone())), 0);
-        Ok(FontAssets { font, data })
+        // Validate once at load time so corrupt fonts fail fast instead of
+        // silently rendering empty text.
+        skrifa::FontRef::from_index(&data, 0)
+            .with_context(|| format!("parsing font {}", path.display()))?;
+        let font = Font::new(Blob::new(Arc::new(data)), 0);
+        Ok(FontAssets { font })
     }
 
     fn font_ref(&self) -> Result<skrifa::FontRef<'_>> {
-        skrifa::FontRef::from_index(&self.data, 0).context("parsing font")
+        skrifa::FontRef::from_index(self.font.data.data(), 0).context("parsing font")
     }
 
     /// Whether the font has a real glyph for `ch` (not notdef). Lets callers

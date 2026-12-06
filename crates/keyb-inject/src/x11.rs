@@ -5,9 +5,10 @@
 //! respects the user's layout; characters the layout can't produce with at
 //! most Shift fail loudly rather than typing the wrong glyph.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -28,6 +29,41 @@ fn keysym_of(c: char) -> u32 {
         _ if (c as u32) < 0x100 => c as u32,
         _ => 0x0100_0000 + c as u32,
     }
+}
+
+fn build_keycode_map(
+    min_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: &[u32],
+) -> Result<HashMap<u32, (u8, bool)>> {
+    if keysyms_per_keycode == 0 {
+        bail!("X11 keyboard mapping has 0 keysyms per keycode");
+    }
+    let mut keycodes = HashMap::new();
+    for (i, syms) in keysyms.chunks(keysyms_per_keycode).enumerate() {
+        let Some(kc) = min_keycode.checked_add(i as u8) else {
+            break;
+        };
+        // Column 0 = plain, column 1 = shifted (group 1). First keycode that
+        // produces a keysym wins, but an unshifted keycode always beats an
+        // earlier shifted one.
+        for (col, &ks) in syms.iter().take(2).enumerate() {
+            if ks == 0 {
+                continue;
+            }
+            let shifted = col == 1;
+            match keycodes.entry(ks) {
+                Entry::Vacant(e) => {
+                    e.insert((kc, shifted));
+                }
+                Entry::Occupied(mut e) if !shifted && e.get().1 => {
+                    e.insert((kc, false));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    Ok(keycodes)
 }
 
 pub struct XtestInjector {
@@ -54,17 +90,7 @@ impl XtestInjector {
             .reply()
             .context("get keyboard mapping")?;
         let per = mapping.keysyms_per_keycode as usize;
-        let mut keycodes = HashMap::new();
-        for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
-            let kc = min + i as u8;
-            // Column 0 = plain, column 1 = shifted (group 1). First keycode
-            // that produces a keysym wins; prefer unshifted.
-            for (col, &ks) in syms.iter().take(2).enumerate() {
-                if ks != 0 {
-                    keycodes.entry(ks).or_insert((kc, col == 1));
-                }
-            }
-        }
+        let keycodes = build_keycode_map(min, per, &mapping.keysyms)?;
         let shift = keycodes
             .get(&KEYSYM_SHIFT_L)
             .map(|&(kc, _)| kc)
@@ -124,5 +150,26 @@ impl Injector for XtestInjector {
             name: "x11-xtest",
             true_retraction: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_keycode_map;
+
+    #[test]
+    fn zero_keysyms_per_keycode_returns_error_instead_of_panicking() {
+        assert!(build_keycode_map(8, 0, &[0x61, 0x41]).is_err());
+    }
+
+    #[test]
+    fn prefers_later_unshifted_keycode_over_earlier_shifted_one() {
+        // Keycode 8 produces '+' shifted; keycode 9 produces '+' unshifted.
+        let plus = '+' as u32;
+        let eq = '=' as u32;
+        let keysyms = [eq, plus, plus, 0];
+        let map = build_keycode_map(8, 2, &keysyms).unwrap();
+        assert_eq!(map.get(&plus), Some(&(9, false)));
+        assert_eq!(map.get(&eq), Some(&(8, false)));
     }
 }

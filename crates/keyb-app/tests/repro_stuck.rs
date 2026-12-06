@@ -65,8 +65,10 @@ impl LanguageModel for Guided {
 fn try_phrase(text: &str, rebase: f64) -> (bool, String) {
     let alphabet = Alphabet::english_full();
     let lm = Guided::new(&alphabet, text);
-    let mut params = EngineParams::default();
-    params.rebase_view_w = rebase;
+    let params = EngineParams {
+        rebase_view_w: rebase,
+        ..EngineParams::default()
+    };
     let mut e = Engine::new(alphabet, Box::new(lm), params);
     e.set_viewport_px(900.0);
     e.speed_bits = 6.0;

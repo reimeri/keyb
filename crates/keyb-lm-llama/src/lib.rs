@@ -61,13 +61,26 @@ impl Default for LlamaConfig {
     }
 }
 
+fn default_model_path_from(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    xdg.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/share"))
+        })
+        .map(|p| p.join("keyb/models/LFM3-1.7B-Base.Q4_K_M.gguf"))
+}
+
 /// `$XDG_DATA_HOME/keyb/models/<default model>` (SPEC §9).
+/// Ignores empty or relative XDG/HOME values per the XDG spec; returns an
+/// empty path if neither is usable so callers never write relative to CWD.
 pub fn default_model_path() -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_default();
-    data.join("keyb/models/LFM3-1.7B-Base.Q4_K_M.gguf")
+    default_model_path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+        .unwrap_or_default()
 }
 
 pub struct LlamaLm {
@@ -524,5 +537,31 @@ mod tests {
             worker_rx.try_recv().is_err(),
             "poll_upgrades must not replay the shed first block"
         );
+    }
+
+    #[test]
+    fn default_model_path_ignores_empty_and_relative_xdg_dirs() {
+        let resolve = |xdg: Option<&str>, home: Option<&str>| {
+            default_model_path_from(
+                xdg.map(std::ffi::OsString::from),
+                home.map(std::ffi::OsString::from),
+            )
+        };
+        assert_eq!(
+            resolve(Some("/data"), Some("/home/u")),
+            Some(PathBuf::from(
+                "/data/keyb/models/LFM3-1.7B-Base.Q4_K_M.gguf"
+            ))
+        );
+        for xdg in [None, Some(""), Some("relative/dir")] {
+            assert_eq!(
+                resolve(xdg, Some("/home/u")),
+                Some(PathBuf::from(
+                    "/home/u/.local/share/keyb/models/LFM3-1.7B-Base.Q4_K_M.gguf"
+                ))
+            );
+        }
+        assert_eq!(resolve(Some(""), Some("relative")), None);
+        assert_eq!(resolve(None, None), None);
     }
 }

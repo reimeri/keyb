@@ -54,6 +54,9 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const FOCUS_RETRY_MIN: Duration = Duration::from_secs(1);
 const FOCUS_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Idle poll interval while expanded and disengaged: lets async LM upgrades
+/// and transient preview deadlines land without rendering at full display Hz.
+const IDLE_POLL: Duration = Duration::from_millis(50);
 
 /// Raw-handle bridge from the layer surface to wgpu. Owning clones of the
 /// connection and surface proxies keeps both alive as long as the wgpu
@@ -107,6 +110,8 @@ struct PendingLayer {
     output_height: u32,
     full_width: u32,
     scale: i32,
+    /// Visibility state this replacement layer was anchored/sized for.
+    visible: bool,
     name: String,
 }
 
@@ -146,6 +151,9 @@ struct AppState {
     /// surface error cannot strand the keyboard on the old output.
     focus_retry: Option<FocusRetry>,
     configured: bool,
+    frame_callback_pending: bool,
+    needs_redraw: bool,
+    idle_poll_at: Option<Instant>,
     exit: bool,
     /// Set only by the on-canvas Close control, so an unrelated render error
     /// delivered in the same dispatch cannot turn an intentional quit into a
@@ -205,8 +213,7 @@ impl AppState {
     /// Size the column to ~1/3 of its current output (unless `KEYB_WIDTH`
     /// pins it). Ignore updates for other monitors.
     fn apply_output_width(&mut self, output: &wl_output::WlOutput) {
-        if self.current_output.as_ref() != Some(output) || std::env::var_os("KEYB_WIDTH").is_some()
-        {
+        if self.current_output.as_ref() != Some(output) || crate::parsed_keyb_width().is_some() {
             return;
         }
         let Some(output_width) = self.output_width(output) else {
@@ -301,6 +308,7 @@ impl AppState {
             output_height,
             full_width,
             scale,
+            visible: self.core.visible,
             name,
         });
         Ok(())
@@ -325,9 +333,10 @@ impl AppState {
             output_height,
             full_width,
             scale,
+            visible,
             name,
         } = pending;
-        let fallback = if self.core.visible {
+        let fallback = if visible {
             (full_width, output_height)
         } else {
             (HANDLE_W, HANDLE_H)
@@ -345,11 +354,20 @@ impl AppState {
         self.scale = scale;
         self.current_output = Some(output);
         self.configured = true;
+        self.frame_callback_pending = false;
+        self.needs_redraw = false;
+        self.idle_poll_at = None;
         self.focus_retry = None;
         self.resize();
         drop(old_render_surface);
         drop(old_layer);
         eprintln!("keyb: moved keyboard to focused output {name}");
+        // If visibility toggled while this migration was in flight, re-apply
+        // the current anchor/size so the replacement matches `self.core.visible`.
+        if visible != self.core.visible {
+            self.apply_layer_visibility();
+            return;
+        }
         self.draw(qh);
     }
 
@@ -369,16 +387,8 @@ impl AppState {
         }
     }
 
-    /// Toggle the OSK between the full column and the collapsed edge handle by
-    /// resizing the layer surface. The following `configure` carries the new
-    /// size and repaints.
-    fn set_visible(&mut self, vis: bool) {
-        if self.core.visible == vis {
-            return;
-        }
-        self.core.visible = vis;
-        self.core.engaged = false;
-        if vis {
+    fn apply_layer_visibility(&mut self) {
+        if self.core.visible {
             self.layer
                 .set_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM);
             self.layer.set_size(self.full_width, 0);
@@ -389,18 +399,43 @@ impl AppState {
         self.layer.commit();
     }
 
+    /// Toggle the OSK between the full column and the collapsed edge handle by
+    /// resizing the layer surface. The following `configure` carries the new
+    /// size and repaints.
+    fn set_visible(&mut self, vis: bool) {
+        if self.core.visible == vis {
+            return;
+        }
+        self.core.visible = vis;
+        self.core.engaged = false;
+        if !vis {
+            self.core.ribbon.clear_chip();
+            self.idle_poll_at = None;
+        }
+        self.apply_layer_visibility();
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.render_surface.is_none() {
             return;
         }
+        self.frame_callback_pending = false;
+        self.needs_redraw = false;
         self.core
             .tick(self.width as f64, self.height as f64, self.scale as f64);
-        // Ask for the next vsync tick only while visible; the collapsed handle
-        // is static, so hidden draws once and the loop goes idle.
-        let frame_requested = self.core.visible;
+        // Pace at full vsync only while actively steering or animating; when
+        // expanded and idle, wake on a gentle timer so async LM upgrades still
+        // animate in without rendering continuously at display refresh rate.
+        let frame_requested = self.core.needs_continuous_redraw();
         if frame_requested {
             let s = self.layer.wl_surface();
             s.frame(qh, s.clone());
+            self.frame_callback_pending = true;
+            self.idle_poll_at = None;
+        } else if self.core.visible {
+            self.idle_poll_at = Some(Instant::now() + IDLE_POLL);
+        } else {
+            self.idle_poll_at = None;
         }
         let (pw, ph) = self.physical();
         let Some(render_surface) = self.render_surface.as_mut() else {
@@ -416,6 +451,7 @@ impl AppState {
                 let surface = self.layer.wl_surface();
                 if !frame_requested {
                     surface.frame(qh, surface.clone());
+                    self.frame_callback_pending = true;
                 }
                 self.layer.commit();
             }
@@ -640,7 +676,10 @@ impl PointerHandler for AppState {
                 PointerEventKind::Leave { .. } => {
                     // No pointer capture yet: a drag that escapes the strip
                     // must not stay engaged forever.
-                    self.core.engaged = false;
+                    if self.core.engaged {
+                        self.core.engaged = false;
+                        self.needs_redraw = true;
+                    }
                 }
                 PointerEventKind::Motion { .. } => self.core.cursor = ev.position,
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
@@ -651,40 +690,55 @@ impl PointerHandler for AppState {
                     } else if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy))
                     {
                         self.core.toggle_context_preview();
+                        self.needs_redraw = true;
                     } else {
                         match ribbon_control_at(self.width as f64, vello::kurbo::Point::new(cx, cy))
                         {
                             Some(RibbonControl::Collapse) => self.set_visible(false),
-                            Some(RibbonControl::Reset) => self.core.reset(),
+                            Some(RibbonControl::Reset) => {
+                                self.core.reset();
+                                self.needs_redraw = true;
+                            }
                             Some(RibbonControl::Copy) => {
                                 self.core.engaged = false;
                                 if let Err(error) = self.core.copy_committed_text() {
                                     eprintln!("keyb: could not copy text: {error:#}");
                                 }
+                                self.needs_redraw = true;
                             }
                             Some(RibbonControl::CaptureContext) => {
                                 self.core.engaged = false;
                                 self.core.capture_context();
+                                self.needs_redraw = true;
                             }
                             Some(RibbonControl::Close) => {
                                 self.core.engaged = false;
                                 self.close_requested = true;
                                 self.exit = true;
                             }
-                            None => self.core.engaged = true,
+                            None => {
+                                self.core.engaged = true;
+                                self.needs_redraw = true;
+                            }
                         }
                     }
                 }
-                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                PointerEventKind::Press { button, .. }
+                    if button == BTN_RIGHT && self.core.visible =>
+                {
                     let (cx, cy) = self.core.cursor;
                     if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
                         self.core.clear_context();
+                        self.needs_redraw = true;
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                    self.core.engaged = false;
+                    if self.core.engaged {
+                        self.core.engaged = false;
+                        self.needs_redraw = true;
+                    }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis { vertical, .. } if self.core.visible => {
                     let lines = if vertical.discrete != 0 {
                         vertical.discrete as f64
                     } else {
@@ -692,6 +746,7 @@ impl PointerHandler for AppState {
                     };
                     // Scroll up = faster (wayland positive axis points down).
                     self.core.adjust_speed(-0.25 * lines);
+                    self.needs_redraw = true;
                 }
                 _ => {}
             }
@@ -769,10 +824,24 @@ pub fn run(core: Core) -> Result<(), LayerError> {
     }
 
     loop {
-        let timeout = state
+        let now = Instant::now();
+        let retry_timeout = state
             .focus_retry
             .as_ref()
-            .map(|retry| retry.attempt_at.saturating_duration_since(Instant::now()));
+            .map(|retry| retry.attempt_at.saturating_duration_since(now));
+        let idle_timeout = if state.core.visible && !state.frame_callback_pending {
+            state
+                .idle_poll_at
+                .map(|at| at.saturating_duration_since(now))
+        } else {
+            None
+        };
+        let timeout = match (retry_timeout, idle_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if let Err(error) = event_loop.dispatch(timeout, &mut state) {
             return Err(Box::new((
                 state.core,
@@ -791,6 +860,21 @@ pub fn run(core: Core) -> Result<(), LayerError> {
         // tear down before starting a queued output migration.
         if state.exit {
             return Ok(());
+        }
+        if state.configured
+            && !state.frame_callback_pending
+            && (state.needs_redraw
+                || (state.core.visible
+                    && state.idle_poll_at.is_some_and(|at| Instant::now() >= at)))
+        {
+            let qh = state.qh.clone();
+            state.draw(&qh);
+            if let Some(error) = state.render_error.take() {
+                return Err(Box::new((state.core, error)));
+            }
+            if state.exit {
+                return Ok(());
+            }
         }
         let migration = state
             .pending_output
@@ -925,6 +1009,9 @@ fn setup(core: Core) -> Result<Setup, LayerError> {
             pending_output: None,
             focus_retry: None,
             configured: false,
+            frame_callback_pending: false,
+            needs_redraw: false,
+            idle_poll_at: None,
             exit: false,
             close_requested: false,
             render_error: None,

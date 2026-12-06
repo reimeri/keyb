@@ -24,15 +24,22 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn user_model_path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    xdg.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/share"))
+        })
+        .map(|data| data.join("keyb/user_model.v1.bin"))
+}
+
 /// `$XDG_DATA_HOME/keyb/user_model.v1.bin` — the persistent user-vocabulary
-/// store, alongside the downloaded models (SPEC §9). Same base-dir resolution
-/// as `keyb_lm_llama::default_model_path`.
-fn user_model_path() -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_default();
-    data.join("keyb/user_model.v1.bin")
+/// store, alongside the downloaded models (SPEC §9). Ignores empty or relative
+/// XDG/HOME values so nothing is ever written relative to CWD.
+fn user_model_path() -> Option<PathBuf> {
+    user_model_path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
 /// Provision and load the default LLM (`KEYB_MODEL` selects a user-managed
@@ -118,12 +125,17 @@ fn main() -> Result<()> {
     // once unused). Opt out with KEYB_NO_PERSONALIZE.
     let lm: Box<dyn LanguageModel> = if env_flag("KEYB_NO_PERSONALIZE") {
         language_model(&alphabet)
-    } else {
+    } else if let Some(path) = user_model_path() {
         Box::new(Personalized::load_or_new(
             alphabet.len(),
             language_model(&alphabet),
-            user_model_path(),
+            path,
         ))
+    } else {
+        eprintln!(
+            "keyb: cannot locate user_model.v1.bin (no absolute XDG_DATA_HOME or HOME) — personalization disabled"
+        );
+        language_model(&alphabet)
     };
 
     let chars: Vec<char> = (0..alphabet.len() as u8)
@@ -184,6 +196,25 @@ mod tests {
         let (cfg, managed) = configured_model(None);
         assert_eq!(cfg.model_path, keyb_lm_llama::default_model_path());
         assert!(managed);
+    }
+
+    #[test]
+    fn user_model_path_ignores_empty_and_relative_xdg_dirs() {
+        let resolve = |xdg: Option<&str>, home: Option<&str>| {
+            user_model_path_from(xdg.map(OsString::from), home.map(OsString::from))
+        };
+        assert_eq!(
+            resolve(Some("/data"), Some("/home/u")),
+            Some(PathBuf::from("/data/keyb/user_model.v1.bin"))
+        );
+        for xdg in [None, Some(""), Some("rel")] {
+            assert_eq!(
+                resolve(xdg, Some("/home/u")),
+                Some(PathBuf::from("/home/u/.local/share/keyb/user_model.v1.bin"))
+            );
+        }
+        assert_eq!(resolve(Some(""), Some("rel")), None);
+        assert_eq!(resolve(None, None), None);
     }
 }
 

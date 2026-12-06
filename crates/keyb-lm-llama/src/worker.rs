@@ -119,6 +119,9 @@ fn validated_prompt_tokens(
     budget: usize,
     tokenize: impl Fn(&str) -> Result<Vec<LlamaToken>, String>,
 ) -> Result<Vec<LlamaToken>, String> {
+    if prompt.contains('\0') {
+        return Err("prompt contains NUL byte".into());
+    }
     if prompt.trim().is_empty() {
         return Err("prompt is empty".into());
     }
@@ -247,10 +250,11 @@ impl<'m> Worker<'m> {
     /// tokenized separately so the budget trims exactly the body; the
     /// boundaries fall on newlines, where BPE merging is a no-op in practice.
     fn prefix_tokens(&self) -> Result<Vec<LlamaToken>, String> {
+        let sanitized = self.context_text.as_deref().map(|t| t.replace('\0', ""));
         assemble_prefix(
             &self.system_prompt_tokens,
-            self.context_text.as_deref(),
-            |text| tokenize(self.model, text).map_err(|e| format!("prefix tokenize: {e}")),
+            sanitized.as_deref().filter(|t| !t.trim().is_empty()),
+            |text| Ok(tokenize(self.model, text)),
         )
     }
 
@@ -293,25 +297,39 @@ impl<'m> Worker<'m> {
             Some(s) => s,
             None => self.evict_lru(src_seq)?,
         };
-        // From here this call owns `seq`: any failure must hand it back to
-        // `free_seqs`, or the branch budget shrinks by one forever and the
-        // worker eventually runs out of sequences entirely.
-        match self.decode_branch(seq, src_seq, tokens, k) {
-            Ok(probs) => {
-                self.tick += 1;
-                self.branches.insert(
-                    tokens.into(),
-                    Branch {
-                        seq,
-                        probs: probs.clone(),
-                        last_used: self.tick,
-                    },
-                );
-                Ok(probs)
-            }
-            Err(e) => {
-                self.free_seqs.push(seq);
-                Err(e)
+        // From here this call owns `seq`. Any failure clears partial KV cells
+        // on `seq` and evicts LRU branches to reclaim unified KV capacity
+        // (which can fill even while `free_seqs` is non-empty) before giving
+        // up and handing `seq` back to `free_seqs`.
+        loop {
+            match self.decode_branch(seq, src_seq, tokens, k) {
+                Ok(probs) => {
+                    self.tick += 1;
+                    self.branches.insert(
+                        tokens.into(),
+                        Branch {
+                            seq,
+                            probs: probs.clone(),
+                            last_used: self.tick,
+                        },
+                    );
+                    return Ok(probs);
+                }
+                Err(e) => {
+                    let _ = self.ctx.clear_kv_cache_seq(Some(seq as u32), None, None);
+                    match self.evict_lru(src_seq) {
+                        Ok(victim_seq) => {
+                            let _ =
+                                self.ctx
+                                    .clear_kv_cache_seq(Some(victim_seq as u32), None, None);
+                            self.free_seqs.push(victim_seq);
+                        }
+                        Err(_) => {
+                            self.free_seqs.push(seq);
+                            return Err(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -374,7 +392,7 @@ impl<'m> Worker<'m> {
         let tokens = if text.is_empty() {
             Vec::new()
         } else {
-            tokenize(self.model, &text).map_err(|e| format!("tokenize: {e}"))?
+            tokenize(self.model, &text)
         };
         let token_ids: Vec<u32> = tokens.iter().map(|t| t.0 as u32).collect();
         let (split, s) = self.vocab.healing_suffix(&token_ids);
@@ -429,9 +447,10 @@ impl<'m> Worker<'m> {
     }
 }
 
-fn tokenize(model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>, std::ffi::NulError> {
-    let c = std::ffi::CString::new(text)?;
-    Ok(model.vocab().tokenize(c.as_bytes(), false, true))
+/// Tokenize plain text without inserting BOS/EOS or interpreting control-token
+/// strings (untrusted clipboard context must never inject special tokens).
+fn tokenize(model: &LlamaModel, text: &str) -> Vec<LlamaToken> {
+    model.vocab().tokenize(text.as_bytes(), false, false)
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -511,12 +530,16 @@ pub fn run(
         .max()
         .unwrap_or(1);
     let budget = prompt_token_budget(ctx.n_ctx(), max_symbol_bytes);
-    let tokenize = |text: &str| tokenize(&model, text).map_err(|e| format!("prompt tokenize: {e}"));
-    let system_prompt_tokens = match validated_prompt_tokens(&cfg.system_prompt, budget, tokenize) {
+    let tokenize_prompt = |text: &str| Ok(tokenize(&model, text));
+    let system_prompt_tokens = match validated_prompt_tokens(
+        &cfg.system_prompt,
+        budget,
+        tokenize_prompt,
+    ) {
         Ok(tokens) => tokens,
         Err(error) => {
             eprintln!("keyb-lm-llama: instructions.txt system prompt: {error} — using default prompt; file left unchanged");
-            match validated_prompt_tokens(DEFAULT_SYSTEM_PROMPT, budget, tokenize) {
+            match validated_prompt_tokens(DEFAULT_SYSTEM_PROMPT, budget, tokenize_prompt) {
                 Ok(tokens) => tokens,
                 Err(error) => {
                     let _ = ready.send(Err(format!("default prompt cannot fit context: {error}")));
@@ -596,7 +619,9 @@ pub fn run(
                 Some(ToWorker::Hint { ctx }) => hint = ctx,
                 Some(ToWorker::Cancel { ctx }) => pending.retain(|c| c != &ctx),
                 Some(ToWorker::SetContext { text, gen }) => {
-                    let text = text.filter(|t| !t.trim().is_empty());
+                    let text = text
+                        .map(|t| t.replace('\0', ""))
+                        .filter(|t| !t.trim().is_empty());
                     if same_context_adopt_generation(&w.context_text, &mut w.gen, &text, gen) {
                         continue;
                     }
@@ -759,6 +784,7 @@ mod tests {
             6
         );
         assert!(validated_prompt_tokens("a", 0, byte_tokens).is_err());
+        assert!(validated_prompt_tokens("a\0b", 1024, byte_tokens).is_err());
         assert!(validated_prompt_tokens("a", 1024, |_| Ok(vec![])).is_err());
         assert!(validated_prompt_tokens("a", 1024, |_| Err("tokenizer error".into())).is_err());
     }
@@ -822,8 +848,7 @@ mod tests {
         let tokens = tokenize(
             &model,
             &"ordinary English text with punctuation. ".repeat(20),
-        )
-        .unwrap();
+        );
         assert!(tokens.len() > ctx.n_batch() as usize);
         let chunked = decode_tokens(&mut ctx, &tokens, 0, 0).unwrap();
         let reference_params = LlamaContextParams::default()
