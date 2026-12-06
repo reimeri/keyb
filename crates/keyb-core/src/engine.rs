@@ -448,6 +448,11 @@ impl Engine {
             .any(|n| n.alive && n.anim_target.is_some())
     }
 
+    /// Short status label for the active prediction backend (e.g. `"LLM"` or `"PPM"`).
+    pub fn model_status_label(&self) -> &'static str {
+        self.lm.status_label()
+    }
+
     /// Committed-text changes since the last call, in order (SPEC §8). The
     /// front end forwards these to the injection worker every frame.
     pub fn drain_text_events(&mut self) -> Vec<TextEvent> {

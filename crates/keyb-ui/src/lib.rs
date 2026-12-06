@@ -497,7 +497,7 @@ impl Gpu {
                 scene,
                 &surface_texture,
                 &RenderParams {
-                    base_color: Color::from_rgb8(0x14, 0x15, 0x20),
+                    base_color: Color::from_rgb8(0x10, 0x12, 0x1B),
                     width: w,
                     height: h,
                     antialiasing_method: AaConfig::Area,

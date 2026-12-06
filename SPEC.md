@@ -563,28 +563,35 @@ chip pins or dismisses it, right-clicking drops the block. Failures flash for
   height. Left edges are widened bottom-up so a box's label strip is never
   covered by its nearest child — without this, a high-probability chain
   (`t→h→e`, each ~99 % of its parent) hides every parent's glyph.
-- **Colors are a placeholder, not the classic Dasher scheme**: hue is a
-  golden-angle function of the leaf symbol (so vertical neighbours differ
-  clearly) and depth alternates lightness only. A colorblind-safe designed
-  palette is still to do. Group boxes get distinct, highly saturated hues
-  (capitals cyan, digits amber, symbols magenta) and render as *containers* —
-  faint tint, bright category-colored border — so they never read as a writable
-  letter. The box under the view center gets a bright outline.
-- **Text LOD**: labels appear when box height ≥ 18 px, at font size
-  `0.55 × height` clamped to 13–64 px (so glyph scaling saturates around 116 px
-  of box height). Below the threshold boxes are color-only. Appearance is a hard
-  cut, not a fade.
+- **Colors**: perceptually uniform OKLCH palette tuned for rapid visual search
+  and high glyph luminance contrast. Letters (`a–z`, `A–Z`) are partitioned into
+  4 contiguous alphabetical zones (`a–f` steel blue, `g–m` deep teal, `n–s` warm
+  olive-sand, `t–z` soft violet) with even/odd sibling and nesting-depth
+  lightness alternation so both alphabetical position and local boundaries read
+  preattentively. Space (`␣`) uses a luminance-inverted bright neutral silver
+  box with dark ink so word boundaries pop out; digits and punctuation take
+  distinct muted families. Group boxes render as *containers* — faint tint,
+  bright harmonized OKLCH border (capitals sky-cyan, digits amber-gold, symbols
+  magenta-orchid) — so they never read as a writable letter. Boxes on the
+  crosshair path get a crisp bright edge and lifted lightness.
+- **Text LOD**: labels fade in smoothly from box height 12 px to 23 px, at font
+  size `0.55 × height` clamped to 11.5–64 px (so glyph scaling saturates around
+  116 px of box height). Below 12 px boxes are color-only.
 - **Committed text ribbon along the top edge** (56 px), showing the tail that
-  fits, plus a caret. The design called for a left-edge ribbon and a separate
+  fits, plus a caret (blue normally, shifting to warm amber while zooming
+  backward to undo). The design called for a left-edge ribbon and a separate
   full-sentence echo strip; the built UI has one top ribbon and **no echo strip**.
 - **Pending preview** (M1 finding): the ribbon also shows, dimmed past the
   caret, the uncommitted text under the crosshair path, and the boxes on that
   path get a bright edge. Letters appear the instant they are steered over;
   the commit debounce then merely brightens them. Without this, users can't
   tell when input actually happens.
-- Steering reference: a vertical origin line at 18 % of the canvas width, a
-  crosshair tick at the vertical center, and — while engaged — a line from the
-  crosshair to the cursor.
+- Steering reference: a dashed vertical origin line at 18 % of the canvas width,
+  a crosshair tick at the vertical center, and — while engaged — a rounded
+  vector from the crosshair to the cursor. Forward steering draws in cool blue;
+  crossing left of the origin line past a small deadband (`dx < -0.02`) switches
+  to warm amber with a solid amber origin line, a subtle tinted left zone, and a
+  compact `← UNDO` pill.
 - Five on-canvas controls in the ribbon: **↺** resets the engine (§5.2), **›**
   collapses the OSK to an edge handle (§7.3), **⎘** copies all finalized
   committed text (excluding the dim pending preview) to the system clipboard,
@@ -592,7 +599,9 @@ chip pins or dismisses it, right-clicking drops the block. Failures flash for
   auxiliary context block (§6.8) at top-left; **×** at top-right quits keyb
   completely. Native Wayland copy uses `ext-data-control`/`wlr-data-control`,
   falling back to X11 clipboard access when available and logging an error
-  otherwise. A speed readout sits bottom-left.
+  otherwise. A translucent bottom-left status pill shows the active model
+  (`LLM` or `PPM` with status dot) and current speed (plus `auto` when adaptive
+  speed is enabled).
 
 ### 7.2 Frame loop
 

@@ -316,6 +316,14 @@ impl LanguageModel for LlamaLm {
         self.ppm.unlearn(context, sym);
     }
 
+    fn status_label(&self) -> &'static str {
+        if self.worker_gone {
+            "PPM"
+        } else {
+            "LLM"
+        }
+    }
+
     fn alphabet_len(&self) -> usize {
         self.n_sym
     }
@@ -563,5 +571,14 @@ mod tests {
         }
         assert_eq!(resolve(Some(""), Some("relative")), None);
         assert_eq!(resolve(None, None), None);
+    }
+
+    #[test]
+    fn status_label_degrades_to_ppm_when_worker_disconnects() {
+        let (mut lm, worker_rx, _worker_tx) = test_lm();
+        assert_eq!(lm.status_label(), "LLM");
+        drop(worker_rx);
+        let _ = lm.predict(&[0]);
+        assert_eq!(lm.status_label(), "PPM");
     }
 }

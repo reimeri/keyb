@@ -51,6 +51,12 @@ pub trait LanguageModel: Send {
     /// cancelled and any cache branch freed (SPEC §6.1, §6.5).
     fn release(&mut self, _context: &[u8]) {}
 
+    /// Short UI status label for the active prediction backend (e.g. `"LLM"` or
+    /// `"PPM"`). Backends that can degrade at runtime may update this dynamically.
+    fn status_label(&self) -> &'static str {
+        "PPM"
+    }
+
     fn alphabet_len(&self) -> usize;
 }
 
@@ -90,6 +96,10 @@ impl<L: LanguageModel + ?Sized> LanguageModel for Box<L> {
 
     fn release(&mut self, context: &[u8]) {
         (**self).release(context);
+    }
+
+    fn status_label(&self) -> &'static str {
+        (**self).status_label()
     }
 
     fn alphabet_len(&self) -> usize {

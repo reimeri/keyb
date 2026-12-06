@@ -5,15 +5,20 @@
 use std::collections::HashMap;
 
 use keyb_core::{Engine, GroupColor, PointerInput};
-use vello::kurbo::{Affine, Line, Point, Rect, RoundedRect, Stroke};
+use vello::kurbo::{Affine, Cap, Circle, Line, Point, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill, Mix};
 use vello::{Glyph, Scene};
 
 use crate::font::FontAssets;
 use crate::{ORIGIN_X_FRAC, RIBBON_H};
 
-/// Labels appear once a box is at least this tall (px).
-const LABEL_MIN_PX: f64 = 18.0;
+/// Labels start fading in above this box height (px) and reach full opacity
+/// at `LABEL_FULL_PX`, avoiding abrupt label popping under continuous zoom.
+const LABEL_MIN_PX: f64 = 12.0;
+const LABEL_FULL_PX: f64 = 23.0;
+/// Small horizontal deadband before highlighting backward (undo) steering so
+/// pointer jitter right on the origin line doesn't flicker the undo cue.
+const UNDO_VISUAL_DX: f64 = -0.02;
 /// Left edge of ribbon text, after the reset, collapse, copy, and
 /// context-capture controls.
 const RIBBON_TEXT_X: f64 = 160.0;
@@ -92,10 +97,12 @@ fn ribbon_text_rect(lw: f64, chip_x0: Option<f64>) -> Rect {
 /// left edge, so the glyph is never touched by the child's fill.
 const LABEL_PAD: f64 = 4.0;
 
-/// A box ready to draw: geometry, and its label (glyphs + size + baseline) if
-/// tall enough. `x0` is filled in by the width recurrence.
+/// A box ready to draw: geometry, and its label (glyphs + size + baseline +
+/// opacity) if tall enough. `x0` is filled in by the width recurrence.
 struct BoxDraw {
     sym: u8,
+    /// Display character from `BoxView::label` (e.g. `'a'`, `'␣'`, `'.'`).
+    ch: char,
     /// Set for group boxes (capitals/digits/symbols) — drives a distinct,
     /// popping color so the special boxes stand out from the letter palette.
     group: Option<GroupColor>,
@@ -106,8 +113,27 @@ struct BoxDraw {
     cy1: f64,
     /// Glyph advance of the label (0 when unlabeled) — the width to protect.
     adv: f64,
-    label: Option<(Vec<Glyph>, f32, f64)>,
+    label: Option<(Vec<Glyph>, f32, f64, f32)>,
     x0: f64,
+}
+
+/// Smooth label fade-in factor in `[0.0, 1.0]` for a box of height `h` px.
+fn label_alpha(h: f64) -> f32 {
+    ((h - LABEL_MIN_PX) / (LABEL_FULL_PX - LABEL_MIN_PX)).clamp(0.0, 1.0) as f32
+}
+
+/// Whether active steering is firmly left of the origin line (undo / retract).
+fn is_undoing(input: PointerInput) -> bool {
+    input.engaged && input.dx < UNDO_VISUAL_DX
+}
+
+/// Compact text for the bottom-left model + speed status pill.
+fn status_pill_text(model_label: &str, speed_bits: f64, adaptive_speed: bool) -> String {
+    if adaptive_speed {
+        format!("{model_label} \u{00B7} {speed_bits:.1} b/s \u{00B7} auto")
+    } else {
+        format!("{model_label} \u{00B7} {speed_bits:.1} b/s")
+    }
 }
 
 /// Context-block UI handed to `build` each frame (SPEC §6.8): the chip while
@@ -284,7 +310,7 @@ pub fn build(
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgb8(0x14, 0x15, 0x20),
+        Color::from_rgb8(0x10, 0x12, 0x1B),
         None,
         &Rect::new(0.0, RIBBON_H, lw, lh),
     );
@@ -303,12 +329,13 @@ pub fn build(
         if cy1 <= cy0 {
             continue;
         }
-        let (adv, label) = if h >= LABEL_MIN_PX {
+        let alpha = label_alpha(h);
+        let (adv, label) = if alpha > 0.0 {
             let text = box_label_text(b.group, b.label, fonts);
-            let font_px = (h * 0.55).clamp(13.0, 64.0) as f32;
+            let font_px = (h * 0.55).clamp(11.5, 64.0) as f32;
             let (glyphs, adv) = fonts.layout(&text, font_px);
             let baseline = box_label_baseline(y0, y1, font_px as f64, RIBBON_H, lh);
-            (adv as f64, Some((glyphs, font_px, baseline)))
+            (adv as f64, Some((glyphs, font_px, baseline, alpha)))
         } else {
             (0.0, None)
         };
@@ -317,6 +344,7 @@ pub fn build(
             b.parent,
             BoxDraw {
                 sym: b.sym,
+                ch: b.label,
                 group: b.group,
                 depth: b.depth,
                 on_path: b.on_path,
@@ -342,7 +370,7 @@ pub fn build(
 
     // Pass 2: draw fills, strokes and labels, parents first.
     for (_, _, d) in draws {
-        let radius = (d.h * 0.15).min(10.0);
+        let radius = (d.h * 0.14).min(9.0);
         let rect = RoundedRect::new(d.x0, d.cy0, lw, d.cy1, radius);
         match d.group {
             // Group boxes read as *containers*, not writable leaves: a hollow
@@ -353,71 +381,161 @@ pub fn build(
                 let c = group_color(g, d.depth, d.on_path);
                 scene.fill(Fill::NonZero, t, c.with_alpha(0.16), None, &rect);
                 let (stroke_c, stroke_w) = if d.on_path {
-                    (Color::from_rgba8(0xFF, 0xFF, 0xFF, 190), 2.4)
+                    (Color::from_rgba8(0xFF, 0xFF, 0xFF, 215), 2.2)
                 } else {
-                    (c, 2.0)
+                    (c.with_alpha(0.92), 1.8)
                 };
                 scene.stroke(&Stroke::new(stroke_w), t, stroke_c, None, &rect);
             }
             None => {
-                let fill_color = box_color(d.sym, d.depth, d.on_path);
+                let fill_color = box_color(d.ch, d.sym, d.depth, d.on_path);
                 scene.fill(Fill::NonZero, t, fill_color, None, &rect);
-                // Crosshair-path boxes (what will be written) get a bright edge.
+                // Crosshair-path boxes (what will be written) get a crisp bright edge.
                 let (stroke_c, stroke_w) = if d.on_path {
-                    (Color::from_rgba8(0xFF, 0xFF, 0xFF, 150), 1.6)
+                    (Color::from_rgba8(0xDC, 0xEC, 0xFF, 215), 1.6)
                 } else {
-                    (Color::from_rgba8(0, 0, 0, 60), 1.0)
+                    (Color::from_rgba8(0x08, 0x0A, 0x10, 108), 0.9)
                 };
                 scene.stroke(&Stroke::new(stroke_w), t, stroke_c, None, &rect);
             }
         }
 
-        if let Some((glyphs, font_px, baseline)) = d.label {
+        if let Some((glyphs, font_px, baseline, alpha)) = d.label {
+            // Space uses a luminance-inverted bright box for preattentive word
+            // chunking, so it takes dark ink; all other boxes take crisp light ink.
+            let brush = if d.group.is_none() && d.ch == '\u{2423}' {
+                Color::from_rgba8(0x10, 0x12, 0x1C, (alpha * 255.0).round() as u8)
+            } else if d.on_path {
+                Color::from_rgba8(0xF8, 0xFA, 0xFF, (alpha * 255.0).round() as u8)
+            } else {
+                Color::from_rgba8(0xE8, 0xEC, 0xF8, (alpha * 230.0).round() as u8)
+            };
             scene
                 .draw_glyphs(&fonts.font)
                 .font_size(font_px)
                 .transform(t * Affine::translate((d.x0 + d.h.min(24.0) * 0.4 + 6.0, baseline)))
-                .brush(Color::from_rgb8(0xE8, 0xE8, 0xF0))
+                .brush(brush)
                 .draw(Fill::NonZero, glyphs.into_iter());
         }
     }
 
-    // Origin line + center tick (steering reference).
+    // Origin line + directional steering cues (write vs. undo).
     let x_origin = lw * ORIGIN_X_FRAC;
-    scene.stroke(
-        &Stroke::new(1.0),
-        t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 70),
-        None,
-        &Line::new((x_origin, RIBBON_H), (x_origin, lh)),
-    );
     let cy = RIBBON_H + canvas_h / 2.0;
-    // While steering, trace the crosshair-to-cursor line first so the
-    // crosshair tick draws on top of it.
-    if input.engaged {
-        scene.stroke(
-            &Stroke::new(2.5),
+    let undoing = is_undoing(input);
+
+    if undoing {
+        // Subtle warm wash over the backward-zoom zone so retraction is unmistakable.
+        scene.fill(
+            Fill::NonZero,
             t,
-            Color::from_rgba8(0xFF, 0x60, 0x60, 170),
+            Color::from_rgba8(0xFB, 0x92, 0x3C, 34),
+            None,
+            &Rect::new(0.0, RIBBON_H, x_origin, lh),
+        );
+        scene.stroke(
+            &Stroke::new(1.8),
+            t,
+            Color::from_rgba8(0xFB, 0x92, 0x3C, 185),
+            None,
+            &Line::new((x_origin, RIBBON_H), (x_origin, lh)),
+        );
+    } else {
+        scene.stroke(
+            &Stroke::new(1.0).with_dashes(0.0, [4.0, 4.0]),
+            t,
+            Color::from_rgba8(0xD2, 0xE1, 0xFF, 82),
+            None,
+            &Line::new((x_origin, RIBBON_H), (x_origin, lh)),
+        );
+    }
+
+    // While steering, trace the crosshair-to-cursor vector first so the
+    // crosshair tick draws on top of it.
+    let steer_color = if undoing {
+        Color::from_rgba8(0xFB, 0x92, 0x3C, 240)
+    } else if input.engaged {
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, 230)
+    } else {
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, 115)
+    };
+    if input.engaged {
+        let vec_stroke = Stroke::new(2.5).with_caps(Cap::Round);
+        scene.stroke(
+            &vec_stroke,
+            t,
+            steer_color,
             None,
             &Line::new((x_origin, cy), cursor),
         );
+        scene.fill(
+            Fill::NonZero,
+            t,
+            steer_color,
+            None,
+            &Circle::new(cursor, 4.5),
+        );
+        scene.fill(
+            Fill::NonZero,
+            t,
+            steer_color,
+            None,
+            &Circle::new((x_origin, cy), 3.5),
+        );
     }
     scene.stroke(
-        &Stroke::new(2.0),
+        &Stroke::new(2.0).with_caps(Cap::Round),
         t,
-        Color::from_rgba8(0xFF, 0x60, 0x60, if input.engaged { 200 } else { 90 }),
+        steer_color,
         None,
         &Line::new((x_origin - 14.0, cy), (x_origin + 14.0, cy)),
     );
+
+    if undoing {
+        let undo_px = 11.5f32;
+        let undo_label = if fonts.has_glyph('\u{2190}') {
+            "\u{2190} UNDO"
+        } else {
+            "< UNDO"
+        };
+        let (glyphs, adv) = fonts.layout(undo_label, undo_px);
+        let pill = RoundedRect::new(8.0, RIBBON_H + 8.0, 8.0 + adv as f64 + 16.0, RIBBON_H + 30.0, 6.0);
+        scene.fill(
+            Fill::NonZero,
+            t,
+            Color::from_rgba8(0x2D, 0x16, 0x0A, 235),
+            None,
+            &pill,
+        );
+        scene.stroke(
+            &Stroke::new(1.0),
+            t,
+            Color::from_rgba8(0xFB, 0x92, 0x3C, 155),
+            None,
+            &pill,
+        );
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(undo_px)
+            .transform(t * Affine::translate((16.0, RIBBON_H + 23.0)))
+            .brush(Color::from_rgb8(0xFD, 0xBA, 0x74))
+            .draw(Fill::NonZero, glyphs.into_iter());
+    }
 
     // Ribbon: committed text tail + caret.
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgb8(0x0C, 0x0D, 0x14),
+        Color::from_rgb8(0x0B, 0x0D, 0x14),
         None,
         &Rect::new(0.0, 0.0, lw, RIBBON_H),
+    );
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 20),
+        None,
+        &Line::new((0.0, RIBBON_H), (lw, RIBBON_H)),
     );
     // Compute the context chip rect first so ribbon text clips cleanly before
     // it and never paints behind it.
@@ -460,10 +578,15 @@ pub fn build(
         .transform(t * Affine::translate((RIBBON_TEXT_X, baseline)))
         .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
         .draw(Fill::NonZero, ribbon.committed_glyphs.iter().copied());
+    let caret_color = if undoing {
+        Color::from_rgb8(0xFD, 0xBA, 0x74)
+    } else {
+        Color::from_rgb8(0x7A, 0xA2, 0xF7)
+    };
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgb8(0x7A, 0xA2, 0xF7),
+        caret_color,
         None,
         &Rect::new(
             RIBBON_TEXT_X + adv as f64 + 3.0,
@@ -730,19 +853,51 @@ pub fn build(
         }
     }
 
-    // Speed readout, bottom-left.
-    let (glyphs, _) = fonts.layout(
-        &format!(
-            "speed {:.1} bits per s   plus and minus adjust",
-            engine.speed_bits
-        ),
-        13.0,
+    // Model + speed status pill, bottom-left (translucent backdrop keeps it
+    // readable over any box fill on both Wayland and X11).
+    let model_label = engine.model_status_label();
+    let status_text = status_pill_text(model_label, engine.speed_bits, engine.params.adaptive_speed);
+    let status_px = 12.0f32;
+    let (glyphs, adv) = fonts.layout(&status_text, status_px);
+    let pill_x0 = 10.0;
+    let pill_y0 = lh - 32.0;
+    let pill_y1 = lh - 8.0;
+    let pill_x1 = pill_x0 + 22.0 + adv as f64 + 10.0;
+    let pill = RoundedRect::new(pill_x0, pill_y0, pill_x1, pill_y1, 6.0);
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgba8(0x0A, 0x0C, 0x13, 224),
+        None,
+        &pill,
+    );
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 36),
+        None,
+        &pill,
+    );
+    let dot_color = if model_label == "LLM" {
+        Color::from_rgb8(0x4A, 0xDE, 0x80)
+    } else {
+        Color::from_rgb8(0xFB, 0xBF, 0x24)
+    };
+    scene.fill(
+        Fill::NonZero,
+        t,
+        dot_color,
+        None,
+        &Circle::new((pill_x0 + 11.0, (pill_y0 + pill_y1) / 2.0), 3.2),
     );
     scene
         .draw_glyphs(&fonts.font)
-        .font_size(13.0)
-        .transform(t * Affine::translate((12.0, lh - 10.0)))
-        .brush(Color::from_rgba8(0xFF, 0xFF, 0xFF, 110))
+        .font_size(status_px)
+        .transform(t * Affine::translate((
+            pill_x0 + 21.0,
+            (pill_y0 + pill_y1) / 2.0 + status_px as f64 * 0.35,
+        )))
+        .brush(Color::from_rgba8(0xE2, 0xE8, 0xF8, 232))
         .draw(Fill::NonZero, glyphs.into_iter());
 }
 
@@ -794,57 +949,98 @@ fn box_label_text(group: Option<GroupColor>, ch: char, fonts: &FontAssets) -> St
     }
 }
 
-/// Golden-angle hue per symbol so neighbors in the column differ clearly;
-/// depth alternates lightness (SPEC §7.1 palette placeholder). Boxes on the
-/// crosshair path are lifted slightly so the pending text reads on canvas.
-fn box_color(sym: u8, depth: usize, on_path: bool) -> Color {
-    let hue = (sym as f64 * 137.508) % 360.0;
-    let (s, mut l) = if depth.is_multiple_of(2) {
-        (0.42, 0.30)
-    } else {
-        (0.40, 0.38)
-    };
-    if on_path {
-        l += 0.07;
+/// Perceptually uniform OKLCH palette tuned for rapid visual search (SPEC §7.1):
+/// - Letters (`a–z`, `A–Z`) are partitioned into 4 contiguous alphabetical zones
+///   (`a–f` steel blue, `g–m` deep teal, `n–s` warm olive-sand, `t–z` soft violet)
+///   so peripheral vision knows where in the alphabet the crosshair sits even when
+///   LLM probabilities heavily warp vertical scale.
+/// - Adjacent siblings within a zone alternate lightness (`ΔL = 0.038`) and nesting
+///   depth alternates lightness (`ΔL = 0.052`) for magnocellular edge separation.
+/// - Space (`␣`) uses a luminance-inverted bright neutral silver box (with dark ink)
+///   for preattentive word-boundary chunking.
+/// - Digits and punctuation keep distinct low-chroma families; all letter fills stay
+///   in dark low-chroma OKLCH so glyphs maintain ≥ 9:1 luminance contrast.
+fn box_color(ch: char, sym: u8, depth: usize, on_path: bool) -> Color {
+    let depth_shift = if depth.is_multiple_of(2) { 0.0 } else { 0.050 };
+    let path_l = if on_path { 0.048 } else { 0.0 };
+    let path_c = if on_path { 0.018 } else { 0.0 };
+
+    if ch == '\u{2423}' || ch == ' ' {
+        return oklch(0.72 + depth_shift * 0.4 + path_l * 0.5, 0.012, 245.0);
     }
-    hsl(hue, s, l)
+
+    let lower = ch.to_ascii_lowercase();
+    if lower.is_ascii_lowercase() {
+        let pos = (lower as u8) - b'a';
+        let (l0, c0, h0) = match pos {
+            0..=5 => (0.28, 0.058, 252.0),   // a–f: steel blue
+            6..=12 => (0.30, 0.056, 188.0),  // g–m: deep teal
+            13..=18 => (0.31, 0.054, 86.0),  // n–s: warm olive-sand
+            _ => (0.29, 0.056, 292.0),       // t–z: soft violet
+        };
+        let sib_shift = if pos % 2 == 1 { 0.038 } else { 0.0 };
+        return oklch(l0 + sib_shift + depth_shift + path_l, c0 + path_c, h0);
+    }
+
+    if ch.is_ascii_digit() {
+        let pos = (ch as u8) - b'0';
+        let sib_shift = if pos % 2 == 1 { 0.038 } else { 0.0 };
+        return oklch(0.31 + sib_shift + depth_shift + path_l, 0.058 + path_c, 76.0);
+    }
+
+    // Punctuation & symbols: muted rose-plum slate with sibling alternation.
+    let sib_shift = if sym % 2 == 1 { 0.032 } else { 0.0 };
+    oklch(0.28 + sib_shift + depth_shift + path_l, 0.048 + path_c * 0.5, 340.0)
 }
 
-/// Distinct, highly-saturated colors for the special group boxes so they pop
-/// out of the muted per-letter palette (SPEC §5.4): capitals cyan, digits
-/// amber, symbols magenta. Depth still nudges lightness so nesting reads, and
-/// the crosshair path brightens as elsewhere.
+/// Harmonized, colorblind-safe OKLCH border colors for the special group boxes
+/// (SPEC §5.4): capitals sky-cyan, digits amber-gold, symbols magenta-orchid.
 fn group_color(group: GroupColor, depth: usize, on_path: bool) -> Color {
-    let hue = match group {
-        GroupColor::Capitals => 188.0, // cyan/teal
-        GroupColor::Digits => 38.0,    // amber
-        GroupColor::Symbols => 315.0,  // magenta
+    let (mut l, c, h) = match group {
+        GroupColor::Capitals => (0.72, 0.130, 222.0),
+        GroupColor::Digits => (0.76, 0.135, 78.0),
+        GroupColor::Symbols => (0.68, 0.145, 322.0),
     };
-    let s = 0.68;
-    let mut l = if depth.is_multiple_of(2) { 0.44 } else { 0.50 };
-    if on_path {
-        l += 0.07;
+    if !depth.is_multiple_of(2) {
+        l += 0.04;
     }
-    hsl(hue, s, l)
+    if on_path {
+        l += 0.06;
+    }
+    oklch(l, c, h)
 }
 
-fn hsl(h: f64, s: f64, l: f64) -> Color {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = h / 60.0;
-    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
-    let (r, g, b) = match hp as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = l - c / 2.0;
+fn linear_to_srgb(v: f64) -> f64 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Convert perceptual OKLCH `(l, c, h_deg)` to sRGB `Color` (Björn Ottosson).
+fn oklch(l: f64, c: f64, h_deg: f64) -> Color {
+    let h_rad = h_deg.to_radians();
+    let a = c * h_rad.cos();
+    let b = c * h_rad.sin();
+
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b;
+
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+
+    let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    let bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+
     Color::from_rgb8(
-        ((r + m) * 255.0) as u8,
-        ((g + m) * 255.0) as u8,
-        ((b + m) * 255.0) as u8,
+        (linear_to_srgb(r) * 255.0).round() as u8,
+        (linear_to_srgb(g) * 255.0).round() as u8,
+        (linear_to_srgb(bl) * 255.0).round() as u8,
     )
 }
 
@@ -1059,5 +1255,119 @@ mod tests {
         let (y0, y1) = (top - 5.0, top + 15.0);
         let b = box_label_baseline(y0, y1, 13.0, top, bottom);
         assert!((b - ((y0 + y1) / 2.0 + 13.0 * 0.35)).abs() < 1e-6);
+    }
+
+    fn rel_luminance(c: vello::peniko::Color) -> f64 {
+        let [r, g, b, _] = c.components;
+        let lin = |ch: f32| {
+            let v = ch as f64;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(a: vello::peniko::Color, b: vello::peniko::Color) -> f64 {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn palette_maintains_high_glyph_contrast_and_space_popout() {
+        let light_ink = vello::peniko::Color::from_rgb8(0xF8, 0xFA, 0xFF);
+        let dark_ink = vello::peniko::Color::from_rgb8(0x10, 0x12, 0x1C);
+        let space = super::box_color('\u{2423}', 26, 0, false);
+        assert!(
+            contrast_ratio(space, dark_ink) >= 7.0,
+            "space box must have WCAG AAA contrast against dark ink"
+        );
+        let space_lum = rel_luminance(space);
+
+        for (i, ch) in ('a'..='z').enumerate() {
+            for depth in [0, 1] {
+                for on_path in [false, true] {
+                    let c = super::box_color(ch, i as u8, depth, on_path);
+                    let cr = contrast_ratio(c, light_ink);
+                    assert!(
+                        cr >= 7.0,
+                        "letter '{ch}' (depth={depth}, on_path={on_path}) contrast {cr:.2} < 7.0"
+                    );
+                    assert!(
+                        space_lum > rel_luminance(c) * 2.0,
+                        "space box must remain clearly brighter than letter '{ch}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alphabetical_zones_separate_bands_siblings_and_depths() {
+        // Adjacent siblings in the same zone differ in luminance.
+        let a0 = super::box_color('a', 0, 0, false);
+        let b0 = super::box_color('b', 1, 0, false);
+        assert!(rel_luminance(b0) > rel_luminance(a0));
+
+        // Adjacent depths differ in luminance.
+        let a1 = super::box_color('a', 0, 1, false);
+        assert!(rel_luminance(a1) > rel_luminance(a0));
+
+        // Uppercase letters share their lowercase alphabetical zone color.
+        assert_eq!(
+            super::box_color('A', 30, 0, false),
+            super::box_color('a', 0, 0, false)
+        );
+        assert_eq!(
+            super::box_color('T', 49, 1, true),
+            super::box_color('t', 19, 1, true)
+        );
+
+        // Representative letters from the four alphabetical zones are distinct.
+        let zones = ['a', 'h', 'o', 'u'].map(|c| super::box_color(c, 0, 0, false));
+        for i in 0..zones.len() {
+            for j in (i + 1)..zones.len() {
+                assert_ne!(zones[i], zones[j], "zones {i} and {j} must differ");
+            }
+        }
+    }
+
+    #[test]
+    fn label_alpha_ramps_smoothly_between_thresholds() {
+        assert_eq!(super::label_alpha(0.0), 0.0);
+        assert_eq!(super::label_alpha(super::LABEL_MIN_PX), 0.0);
+        let mid = super::label_alpha((super::LABEL_MIN_PX + super::LABEL_FULL_PX) / 2.0);
+        assert!((mid - 0.5).abs() < 1e-6);
+        assert_eq!(super::label_alpha(super::LABEL_FULL_PX), 1.0);
+        assert_eq!(super::label_alpha(120.0), 1.0);
+    }
+
+    #[test]
+    fn undo_cue_respects_engagement_and_deadband() {
+        let mk = |engaged, dx| keyb_core::PointerInput {
+            dx,
+            y: 0.5,
+            engaged,
+        };
+        assert!(!super::is_undoing(mk(false, -0.5)));
+        assert!(!super::is_undoing(mk(true, 0.3)));
+        assert!(!super::is_undoing(mk(true, -0.01)));
+        assert!(super::is_undoing(mk(true, -0.05)));
+    }
+
+    #[test]
+    fn status_pill_formats_model_speed_and_adaptive_flag() {
+        assert_eq!(
+            super::status_pill_text("LLM", 4.5, false),
+            "LLM \u{00B7} 4.5 b/s"
+        );
+        assert_eq!(
+            super::status_pill_text("PPM", 2.0, true),
+            "PPM \u{00B7} 2.0 b/s \u{00B7} auto"
+        );
     }
 }

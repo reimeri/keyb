@@ -673,6 +673,10 @@ impl LanguageModel for Personalized {
         self.inner.release(context);
     }
 
+    fn status_label(&self) -> &'static str {
+        self.inner.status_label()
+    }
+
     fn alphabet_len(&self) -> usize {
         self.inner.alphabet_len()
     }
