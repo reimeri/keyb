@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keyb_core::LanguageModel;
+use keyb_core::{LanguageModel, ModelStatus};
 
 /// Escape-smoothing constants (shared with `PpmModel`; Dasher lineage).
 const ALPHA: f64 = 0.49;
@@ -554,6 +554,9 @@ pub struct Personalized {
     saver: Option<SaveWorker>,
     commits_since_save: u32,
     dirty: bool,
+    /// UI privacy toggle (SPEC §9): when true, new commits/retractions are not
+    /// recorded into the persistent user vocabulary.
+    paused: bool,
 }
 
 impl Personalized {
@@ -570,6 +573,7 @@ impl Personalized {
             path,
             commits_since_save: 0,
             dirty: false,
+            paused: false,
         }
     }
 
@@ -635,6 +639,9 @@ impl LanguageModel for Personalized {
 
     fn note_commit(&mut self, context: &[u8], sym: u8) {
         self.inner.note_commit(context, sym);
+        if self.paused {
+            return;
+        }
         self.user.learn(context, sym, now_secs());
         self.dirty = true;
         self.commits_since_save += 1;
@@ -645,6 +652,9 @@ impl LanguageModel for Personalized {
 
     fn note_retract(&mut self, context: &[u8], sym: u8) {
         self.inner.note_retract(context, sym);
+        if self.paused {
+            return;
+        }
         self.user.unlearn(context, sym, now_secs());
         self.dirty = true;
     }
@@ -675,6 +685,22 @@ impl LanguageModel for Personalized {
 
     fn status_label(&self) -> &'static str {
         self.inner.status_label()
+    }
+
+    fn status(&self) -> ModelStatus {
+        self.inner.status()
+    }
+
+    fn take_model_upgraded(&mut self) -> bool {
+        self.inner.take_model_upgraded()
+    }
+
+    fn learning_enabled(&self) -> Option<bool> {
+        Some(!self.paused)
+    }
+
+    fn set_learning_enabled(&mut self, enabled: bool) {
+        self.paused = !enabled;
     }
 
     fn alphabet_len(&self) -> usize {
@@ -958,5 +984,44 @@ mod tests {
         dup.push(3);
         dup.extend_from_slice(&2.0f32.to_le_bytes());
         assert!(UserModel::parse(&dup, N).is_none());
+    }
+
+    #[test]
+    fn paused_learning_ignores_commits_until_resumed() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyb-user-pause-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("user_model.v1.bin");
+        let _ = std::fs::remove_file(&path);
+        let mut p = Personalized::load_or_new(
+            N,
+            Box::new(keyb_core::lm::UniformModel(N)),
+            path.clone(),
+        );
+        assert_eq!(p.learning_enabled(), Some(true));
+        let base_prob = p.predict(&[0, 1])[2];
+
+        p.set_learning_enabled(false);
+        assert_eq!(p.learning_enabled(), Some(false));
+        for _ in 0..8 {
+            p.note_commit(&[0, 1], 2);
+        }
+        assert!(
+            (p.predict(&[0, 1])[2] - base_prob).abs() < 1e-12,
+            "paused personalization must not learn committed symbols"
+        );
+
+        p.set_learning_enabled(true);
+        assert_eq!(p.learning_enabled(), Some(true));
+        for _ in 0..8 {
+            p.note_commit(&[0, 1], 2);
+        }
+        assert!(
+            p.predict(&[0, 1])[2] > base_prob * 1.5,
+            "resuming personalization must learn again"
+        );
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,12 +60,22 @@ struct ToolbarNotice {
     until: Instant,
 }
 
+/// Screen edge the OSK column and collapsed handle anchor to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockSide {
+    Left,
+    #[default]
+    Right,
+}
+
 /// Action requested by `Core::handle_left_press` for the window shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PressOutcome {
     None,
     Redraw,
     SetVisible(bool),
+    SetDockSide(DockSide),
+    AdjustWidth(i32),
     Quit,
 }
 
@@ -115,6 +125,13 @@ pub(crate) struct Core {
     pub cursor_inside: bool,
     pub(crate) hover: Option<scene::HitTarget>,
     pub engaged: bool,
+    /// Whether the user has steered at least once this session (hides the
+    /// first-run onboarding hint card permanently once steering starts).
+    pub has_steered: bool,
+    /// Whether the in-canvas quick settings popover is open.
+    pub settings_open: bool,
+    /// Active screen edge anchor for layer-shell / X11 dock frontends.
+    pub dock_side: DockSide,
     /// Whether the OSK is expanded. When false the engine is frozen and only
     /// the collapsed handle is drawn (SPEC §7.3: dismissible overlay).
     pub visible: bool,
@@ -143,6 +160,9 @@ impl Core {
             cursor_inside: false,
             hover: None,
             engaged: false,
+            has_steered: false,
+            settings_open: false,
+            dock_side: DockSide::Right,
             visible: true,
             sink,
             clipboard: None,
@@ -205,8 +225,8 @@ impl Core {
     }
 
     /// Unified primary-button click router shared by both window frontends.
-    /// Clicking dead space in the ribbon header or status pill never engages
-    /// stray steering.
+    /// Clicking dead space in the ribbon header, status pill, or open settings
+    /// popover never engages stray steering.
     pub(crate) fn handle_left_press(&mut self, lw: f64) -> PressOutcome {
         if !self.visible {
             self.hover = None;
@@ -215,14 +235,27 @@ impl Core {
         let point = vello::kurbo::Point::new(self.cursor.0, self.cursor.1);
         match scene::hit_target_at(self.visible, lw, &self.ribbon, point) {
             Some(scene::HitTarget::ContextChip) => {
+                self.settings_open = false;
                 self.toggle_context_preview();
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::PrivacyBadge) => {
+                self.engaged = false;
+                self.settings_open = true;
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::Settings)) => {
+                self.engaged = false;
+                self.settings_open = !self.settings_open;
                 PressOutcome::Redraw
             }
             Some(scene::HitTarget::Ribbon(scene::RibbonControl::Collapse)) => {
                 self.hover = None;
+                self.settings_open = false;
                 PressOutcome::SetVisible(false)
             }
             Some(scene::HitTarget::Ribbon(scene::RibbonControl::Reset)) => {
+                self.settings_open = false;
                 self.reset_with_notice();
                 PressOutcome::Redraw
             }
@@ -233,6 +266,7 @@ impl Core {
             }
             Some(scene::HitTarget::Ribbon(scene::RibbonControl::CaptureContext)) => {
                 self.engaged = false;
+                self.settings_open = false;
                 self.capture_context();
                 PressOutcome::Redraw
             }
@@ -240,20 +274,61 @@ impl Core {
                 self.engaged = false;
                 PressOutcome::Quit
             }
-            Some(scene::HitTarget::SpeedDown) => {
+            Some(scene::HitTarget::SpeedDown | scene::HitTarget::SettingsSpeedDown) => {
                 self.engaged = false;
                 self.adjust_speed(-0.5);
                 PressOutcome::Redraw
             }
-            Some(scene::HitTarget::SpeedUp) => {
+            Some(scene::HitTarget::SpeedUp | scene::HitTarget::SettingsSpeedUp) => {
                 self.engaged = false;
                 self.adjust_speed(0.5);
                 PressOutcome::Redraw
             }
+            Some(scene::HitTarget::SettingsToggleAdaptive) => {
+                self.engaged = false;
+                self.engine.params.adaptive_speed = !self.engine.params.adaptive_speed;
+                if self.engine.params.adaptive_speed {
+                    let floor = self.engine.params.min_bits_per_sec.clamp(1.0, 10.0);
+                    let cap = self.engine.params.max_bits_per_sec.max(floor);
+                    self.engine.params.max_bits_per_sec = cap;
+                    self.engine.speed_bits = self.engine.speed_bits.clamp(floor, cap);
+                }
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::SettingsToggleLearning) => {
+                self.engaged = false;
+                if let Some(enabled) = self.engine.learning_enabled() {
+                    self.engine.set_learning_enabled(!enabled);
+                }
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::SettingsDock(side)) => {
+                self.engaged = false;
+                self.dock_side = side;
+                PressOutcome::SetDockSide(side)
+            }
+            Some(scene::HitTarget::SettingsWidthDown) => {
+                self.engaged = false;
+                PressOutcome::AdjustWidth(-60)
+            }
+            Some(scene::HitTarget::SettingsWidthUp) => {
+                self.engaged = false;
+                PressOutcome::AdjustWidth(60)
+            }
             Some(scene::HitTarget::Handle) => PressOutcome::SetVisible(true),
             None => {
+                if self.settings_open {
+                    // Clicking outside the popover dismisses it cleanly
+                    // without engaging steering on that tap.
+                    if scene::is_steering_point(&self.ribbon, point) {
+                        self.settings_open = false;
+                        return PressOutcome::Redraw;
+                    }
+                    return PressOutcome::None;
+                }
                 if scene::is_steering_point(&self.ribbon, point) {
                     self.engaged = true;
+                    self.has_steered = true;
                     self.hover = None;
                     PressOutcome::Redraw
                 } else {
@@ -445,7 +520,15 @@ impl Core {
             // Frozen: no engine step, no commits — just the collapsed handle.
             self.ribbon.clear_interactive();
             let hovered = self.hover == Some(scene::HitTarget::Handle);
-            scene::build_handle(&mut self.scene, &self.fonts, lw, lh, scale, hovered);
+            scene::build_handle(
+                &mut self.scene,
+                &self.fonts,
+                lw,
+                lh,
+                scale,
+                self.dock_side,
+                hovered,
+            );
             return;
         }
 
@@ -460,6 +543,10 @@ impl Core {
             ctx: context_view(&self.context, &self.flash, self.engaged),
             notice: notice_view(&self.notice, now),
             hover: if self.engaged { None } else { self.hover },
+            settings_open: self.settings_open,
+            show_onboarding: !self.has_steered,
+            dock_side: self.dock_side,
+            column_width_px: lw.round().max(1.0) as u32,
         };
         scene::build(
             &mut self.scene,

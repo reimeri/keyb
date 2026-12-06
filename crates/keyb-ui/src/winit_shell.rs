@@ -19,7 +19,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::scene::{CursorRole, MIN_CANVAS_W};
-use crate::{osk_width, Core, Gpu, PressOutcome, HANDLE_H, HANDLE_W, RIBBON_H};
+use crate::{osk_width, Core, DockSide, Gpu, PressOutcome, HANDLE_H, HANDLE_W, RIBBON_H};
 
 fn cursor_icon(role: CursorRole) -> CursorIcon {
     match role {
@@ -44,12 +44,13 @@ fn clamp_osk_width(width: u32, monitor_width: u32, scale: f64) -> u32 {
 }
 
 /// Physical X11 window bounds for the logical-size handle, anchored at the
-/// right edge of the expanded column, centered vertically like the layer shell.
-/// Nonzero monitor origins are preserved.
+/// docked edge of the expanded column, centered vertically like the layer
+/// shell. Nonzero monitor origins are preserved.
 fn handle_geometry(
     pos: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
     scale: f64,
+    dock_side: DockSide,
 ) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
     let desired: PhysicalSize<u32> =
         LogicalSize::new(HANDLE_W as f64, HANDLE_H as f64).to_physical(scale);
@@ -57,9 +58,13 @@ fn handle_geometry(
         desired.width.min(size.width),
         desired.height.min(size.height),
     );
+    let x = match dock_side {
+        DockSide::Right => pos.x.saturating_add((size.width - handle.width) as i32),
+        DockSide::Left => pos.x,
+    };
     (
         PhysicalPosition::new(
-            pos.x.saturating_add((size.width - handle.width) as i32),
+            x,
             pos.y
                 .saturating_add(((size.height - handle.height) / 2) as i32),
         ),
@@ -161,8 +166,12 @@ impl App {
                     }
                 };
                 let size = state.window.inner_size();
-                let (handle_pos, handle_size) =
-                    handle_geometry(pos, size, state.window.scale_factor());
+                let (handle_pos, handle_size) = handle_geometry(
+                    pos,
+                    size,
+                    state.window.scale_factor(),
+                    self.core.dock_side,
+                );
                 self.expanded_bounds = Some((pos, size));
                 let _ = state.window.request_inner_size(handle_size);
                 state.window.set_outer_position(handle_pos);
@@ -175,6 +184,38 @@ impl App {
         if !visible {
             self.core.ribbon.clear_interactive();
             self.idle_poll_at = None;
+        }
+        self.dirty = true;
+    }
+
+    fn apply_dock_and_width(&mut self, width_delta_logical: i32) {
+        let Some(state) = &self.state else { return };
+        let scale = state.window.scale_factor();
+        let size = state.window.inner_size();
+        let cur_lw = (size.width as f64 / scale).round() as i32;
+        if self.osk {
+            let monitor = state.window.current_monitor();
+            let (mpos, msize) = monitor
+                .map(|m| (m.position(), m.size()))
+                .unwrap_or((PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)));
+            let max_lw = ((msize.width as f64 / scale) * 0.75).max(300.0) as i32;
+            let next_lw = (cur_lw + width_delta_logical).clamp(260, max_lw);
+            let next_pw = clamp_osk_width((next_lw as f64 * scale).round() as u32, msize.width, scale);
+            let next_x = match self.core.dock_side {
+                DockSide::Left => mpos.x,
+                DockSide::Right => mpos.x + msize.width.saturating_sub(next_pw) as i32,
+            };
+            let _ = state
+                .window
+                .request_inner_size(PhysicalSize::new(next_pw, size.height));
+            state
+                .window
+                .set_outer_position(PhysicalPosition::new(next_x, mpos.y));
+        } else if width_delta_logical != 0 {
+            let next_lw = (cur_lw + width_delta_logical).clamp(260, 1800) as f64;
+            let _ = state
+                .window
+                .request_inner_size(LogicalSize::new(next_lw, size.height as f64 / scale));
         }
         self.dirty = true;
     }
@@ -204,6 +245,8 @@ impl App {
                 self.apply_cursor(role);
             }
             PressOutcome::SetVisible(vis) => self.set_visible(vis),
+            PressOutcome::SetDockSide(_) => self.apply_dock_and_width(0),
+            PressOutcome::AdjustWidth(delta) => self.apply_dock_and_width(delta),
             PressOutcome::Quit => event_loop.exit(),
         }
     }
@@ -424,30 +467,42 @@ pub fn run(core: Core, osk: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{clamp_osk_width, handle_geometry};
+    use crate::DockSide;
     use winit::dpi::{PhysicalPosition, PhysicalSize};
 
     #[test]
     fn osk_width_preserves_distinct_toolbar_controls() {
-        assert_eq!(clamp_osk_width(100, 1920, 1.0), 188);
-        assert_eq!(clamp_osk_width(100, 3840, 2.0), 376);
+        assert_eq!(clamp_osk_width(100, 1920, 1.0), 220);
+        assert_eq!(clamp_osk_width(100, 3840, 2.0), 440);
         assert_eq!(clamp_osk_width(100, 80, 1.0), 80);
     }
 
     #[test]
-    fn handle_is_scaled_and_right_edge_centered() {
+    fn handle_is_scaled_and_edge_centered() {
         assert_eq!(
             handle_geometry(
                 PhysicalPosition::new(100, 50),
                 PhysicalSize::new(400, 1000),
-                1.0
+                1.0,
+                DockSide::Right,
             ),
             (PhysicalPosition::new(472, 495), PhysicalSize::new(28, 110))
         );
         assert_eq!(
             handle_geometry(
+                PhysicalPosition::new(100, 50),
+                PhysicalSize::new(400, 1000),
+                1.0,
+                DockSide::Left,
+            ),
+            (PhysicalPosition::new(100, 495), PhysicalSize::new(28, 110))
+        );
+        assert_eq!(
+            handle_geometry(
                 PhysicalPosition::new(-1500, -300),
                 PhysicalSize::new(600, 900),
-                2.0
+                2.0,
+                DockSide::Right,
             ),
             (PhysicalPosition::new(-956, 40), PhysicalSize::new(56, 220))
         );
@@ -459,7 +514,8 @@ mod tests {
             handle_geometry(
                 PhysicalPosition::new(10, 20),
                 PhysicalSize::new(20, 80),
-                1.0
+                1.0,
+                DockSide::Right,
             ),
             (PhysicalPosition::new(10, 20), PhysicalSize::new(20, 80))
         );

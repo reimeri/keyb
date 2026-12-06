@@ -46,7 +46,7 @@ use wayland_client::{
 };
 
 use crate::scene::CursorRole;
-use crate::{osk_width, Core, Gpu, PressOutcome, RenderOutcome, HANDLE_H, HANDLE_W};
+use crate::{osk_width, Core, DockSide, Gpu, PressOutcome, RenderOutcome, HANDLE_H, HANDLE_W};
 
 fn cursor_icon(role: CursorRole) -> CursorIcon {
     match role {
@@ -147,6 +147,9 @@ struct AppState {
     /// Shown column width, preserved across a hide (while hidden, `width` holds
     /// the small handle size instead).
     full_width: u32,
+    /// True once the user adjusts column width from the Settings popover, so
+    /// output metadata refreshes do not clobber their chosen width.
+    custom_width: bool,
     scale: i32,
     /// Output currently hosting the layer surface. It is learned from
     /// `surface_enter` for the compositor-selected initial placement.
@@ -219,10 +222,20 @@ impl AppState {
         self.output_size(output).map(|(width, _)| width)
     }
 
+    fn dock_anchor(&self) -> Anchor {
+        match self.core.dock_side {
+            DockSide::Left => Anchor::LEFT,
+            DockSide::Right => Anchor::RIGHT,
+        }
+    }
+
     /// Size the column to ~1/3 of its current output (unless `KEYB_WIDTH`
-    /// pins it). Ignore updates for other monitors.
+    /// or the in-app width stepper pinned it). Ignore updates for other monitors.
     fn apply_output_width(&mut self, output: &wl_output::WlOutput) {
-        if self.current_output.as_ref() != Some(output) || crate::parsed_keyb_width().is_some() {
+        if self.current_output.as_ref() != Some(output)
+            || crate::parsed_keyb_width().is_some()
+            || self.custom_width
+        {
             return;
         }
         let Some(output_width) = self.output_width(output) else {
@@ -280,11 +293,12 @@ impl AppState {
             Some("keyb"),
             Some(&output),
         );
+        let edge = self.dock_anchor();
         if self.core.visible {
-            layer.set_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM);
+            layer.set_anchor(edge | Anchor::TOP | Anchor::BOTTOM);
             layer.set_size(full_width, 0);
         } else {
-            layer.set_anchor(Anchor::RIGHT);
+            layer.set_anchor(edge);
             layer.set_size(HANDLE_W, HANDLE_H);
         }
         layer.set_exclusive_zone(0);
@@ -397,15 +411,36 @@ impl AppState {
     }
 
     fn apply_layer_visibility(&mut self) {
+        let edge = self.dock_anchor();
         if self.core.visible {
-            self.layer
-                .set_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM);
+            self.layer.set_anchor(edge | Anchor::TOP | Anchor::BOTTOM);
             self.layer.set_size(self.full_width, 0);
         } else {
-            self.layer.set_anchor(Anchor::RIGHT);
+            self.layer.set_anchor(edge);
             self.layer.set_size(HANDLE_W, HANDLE_H);
         }
         self.layer.commit();
+    }
+
+    fn adjust_column_width(&mut self, delta: i32) {
+        let max_w = self
+            .current_output
+            .as_ref()
+            .and_then(|o| self.output_width(o))
+            .map(|w| (w * 3 / 4).max(300))
+            .unwrap_or(1400);
+        let next = (self.full_width as i32 + delta).clamp(260, max_w as i32) as u32;
+        if next == self.full_width {
+            return;
+        }
+        self.custom_width = true;
+        self.full_width = next;
+        if self.core.visible {
+            self.width = next;
+            self.layer.set_size(next, 0);
+            self.layer.commit();
+            self.needs_redraw = true;
+        }
     }
 
     /// Toggle the OSK between the full column and the collapsed edge handle by
@@ -722,6 +757,13 @@ impl PointerHandler for AppState {
                             self.apply_cursor(conn, role, false);
                         }
                         PressOutcome::SetVisible(vis) => self.set_visible(vis),
+                        PressOutcome::SetDockSide(_side) => {
+                            self.apply_layer_visibility();
+                            self.needs_redraw = true;
+                        }
+                        PressOutcome::AdjustWidth(delta) => {
+                            self.adjust_column_width(delta);
+                        }
                         PressOutcome::Quit => {
                             self.close_requested = true;
                             self.exit = true;
@@ -1008,6 +1050,7 @@ fn setup(core: Core) -> Result<Setup, LayerError> {
             width: w,
             height: h,
             full_width: w,
+            custom_width: false,
             scale: 1,
             current_output: None,
             desired_output: None,

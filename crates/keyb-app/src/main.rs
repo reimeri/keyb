@@ -1,11 +1,12 @@
 use anyhow::Result;
 use keyb_core::{Alphabet, Engine, EngineParams, LanguageModel, TextEvent};
 use keyb_inject::{Injector, RetractionLedger};
-use keyb_lm_llama::{LlamaConfig, LlamaLm};
+use keyb_lm_llama::LlamaConfig;
 use keyb_lm_ppm::{Personalized, PpmModel};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+mod async_lm;
 mod instructions;
 mod model_download;
 
@@ -43,30 +44,25 @@ fn user_model_path() -> Option<PathBuf> {
 }
 
 /// Provision and load the default LLM (`KEYB_MODEL` selects a user-managed
-/// file), falling back to PPM so download and load failures never prevent use.
+/// file) in the background so the keyboard window opens immediately on PPM
+/// and seamlessly upgrades once the LLM is ready.
 fn language_model(alphabet: &Alphabet) -> Box<dyn LanguageModel> {
     let (mut cfg, managed_default) = configured_model(std::env::var_os("KEYB_MODEL"));
     cfg.system_prompt = instructions::load();
-    if managed_default && !env_flag("KEYB_NO_MODEL_DOWNLOAD") {
-        if let Err(error) = model_download::ensure_default_model(&cfg.model_path) {
-            eprintln!("keyb: model download failed: {error:#} — running on PPM only");
-            return Box::new(PpmModel::seeded(alphabet));
-        }
-    }
-    if !cfg.model_path.exists() {
+    let allow_download = managed_default && !env_flag("KEYB_NO_MODEL_DOWNLOAD");
+    if !allow_download && !cfg.model_path.exists() {
         eprintln!(
             "keyb: no model at {} — running on PPM only",
             cfg.model_path.display()
         );
         return Box::new(PpmModel::seeded(alphabet));
     }
-    match LlamaLm::new(alphabet, cfg) {
-        Ok(lm) => Box::new(lm),
-        Err(e) => {
-            eprintln!("keyb: {e} — running on PPM only");
-            Box::new(PpmModel::seeded(alphabet))
-        }
-    }
+    Box::new(async_lm::AsyncProvisionedLm::spawn(
+        alphabet,
+        cfg,
+        managed_default,
+        allow_download,
+    ))
 }
 
 /// Injection worker (SPEC §8): owns the backend and the rolling retraction

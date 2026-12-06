@@ -18,7 +18,7 @@
 //! bit-for-bit what it was before grouping existed.
 
 use crate::alphabet::{Alphabet, GroupColor, Item};
-use crate::lm::LanguageModel;
+use crate::lm::{LanguageModel, ModelStatus};
 
 /// Per-frame steering input, already normalized by the front end.
 #[derive(Clone, Copy, Debug)]
@@ -453,6 +453,21 @@ impl Engine {
         self.lm.status_label()
     }
 
+    /// Rich backend status, including background download/load progress.
+    pub fn model_status(&self) -> ModelStatus {
+        self.lm.status()
+    }
+
+    /// Whether persistent user-vocabulary learning is present and active.
+    pub fn learning_enabled(&self) -> Option<bool> {
+        self.lm.learning_enabled()
+    }
+
+    /// Pause or resume persistent user-vocabulary learning (SPEC §9).
+    pub fn set_learning_enabled(&mut self, enabled: bool) {
+        self.lm.set_learning_enabled(enabled);
+    }
+
     /// Committed-text changes since the last call, in order (SPEC §8). The
     /// front end forwards these to the injection worker every frame.
     pub fn drain_text_events(&mut self) -> Vec<TextEvent> {
@@ -478,6 +493,9 @@ impl Engine {
         }
         self.prev_y = input.y;
         self.apply_upgrades();
+        if self.lm.take_model_upgraded() {
+            self.refresh_visible_predictions();
+        }
         self.animate_partitions(dt);
         self.climb_out_if_outside();
         self.maintain_tree();

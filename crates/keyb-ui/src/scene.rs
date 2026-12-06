@@ -4,13 +4,13 @@
 
 use std::collections::HashMap;
 
-use keyb_core::{Engine, GroupColor, PointerInput};
+use keyb_core::{Engine, GroupColor, ModelStatus, PointerInput};
 use vello::kurbo::{Affine, Cap, Circle, Line, Point, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill, Mix};
 use vello::{Glyph, Scene};
 
 use crate::font::FontAssets;
-use crate::{ORIGIN_X_FRAC, RIBBON_H, TOOLBAR_H};
+use crate::{DockSide, ORIGIN_X_FRAC, RIBBON_H, TOOLBAR_H};
 
 /// Labels start fading in above this box height (px) and reach full opacity
 /// at `LABEL_FULL_PX`, avoiding abrupt label popping under continuous zoom.
@@ -21,8 +21,8 @@ const LABEL_FULL_PX: f64 = 23.0;
 const UNDO_VISUAL_DX: f64 = -0.02;
 /// Left edge of ribbon text on the dedicated full-width text row.
 const RIBBON_TEXT_X: f64 = 12.0;
-/// Smallest canvas width at which the five toolbar controls remain separate.
-pub(crate) const MIN_CANVAS_W: f64 = 188.0;
+/// Smallest canvas width at which the six toolbar controls remain separate.
+pub(crate) const MIN_CANVAS_W: f64 = 220.0;
 
 /// Hit-testable rectangle (logical px) of the reset button at the toolbar's
 /// top-left. Tapping it returns the engine to its start state (SPEC §7).
@@ -45,6 +45,10 @@ pub fn copy_button_rect() -> Rect {
 pub fn capture_button_rect() -> Rect {
     Rect::new(112.0, 6.0, 140.0, 32.0)
 }
+/// Hit-testable rectangle of the quick-settings button beside Close.
+pub fn settings_button_rect(lw: f64) -> Rect {
+    Rect::new(lw - 72.0, 6.0, lw - 44.0, 32.0)
+}
 /// Hit-testable rectangle of the close button at the toolbar's top-right.
 /// Tapping it quits keyb completely.
 pub fn close_button_rect(lw: f64) -> Rect {
@@ -57,6 +61,7 @@ pub(crate) enum RibbonControl {
     Collapse,
     Copy,
     CaptureContext,
+    Settings,
     Close,
 }
 
@@ -65,8 +70,16 @@ pub(crate) enum RibbonControl {
 pub(crate) enum HitTarget {
     Ribbon(RibbonControl),
     ContextChip,
+    PrivacyBadge,
     SpeedDown,
     SpeedUp,
+    SettingsToggleAdaptive,
+    SettingsToggleLearning,
+    SettingsSpeedDown,
+    SettingsSpeedUp,
+    SettingsDock(DockSide),
+    SettingsWidthDown,
+    SettingsWidthUp,
     Handle,
 }
 
@@ -89,6 +102,8 @@ pub(crate) fn ribbon_control_at(lw: f64, point: Point) -> Option<RibbonControl> 
         Some(RibbonControl::Copy)
     } else if capture_button_rect().contains(point) {
         Some(RibbonControl::CaptureContext)
+    } else if settings_button_rect(lw).contains(point) {
+        Some(RibbonControl::Settings)
     } else if close_button_rect(lw).contains(point) {
         Some(RibbonControl::Close)
     } else {
@@ -96,8 +111,8 @@ pub(crate) fn ribbon_control_at(lw: f64, point: Point) -> Option<RibbonControl> 
     }
 }
 
-/// Resolve any interactive UI target (toolbar button, context chip, speed
-/// stepper, or collapsed handle) at `point`.
+/// Resolve any interactive UI target (toolbar button, context chip, settings
+/// control, speed stepper, or collapsed handle) at `point`.
 pub(crate) fn hit_target_at(
     visible: bool,
     lw: f64,
@@ -107,8 +122,41 @@ pub(crate) fn hit_target_at(
     if !visible {
         return Some(HitTarget::Handle);
     }
+    // Settings popover overlays the upper canvas when open, so check its
+    // controls before anything underneath.
+    if let Some(panel_rect) = ribbon.settings_panel_rect {
+        if panel_rect.contains(point) {
+            if ribbon.settings_adaptive_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsToggleAdaptive);
+            }
+            if ribbon.settings_learning_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsToggleLearning);
+            }
+            if ribbon.settings_speed_down_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsSpeedDown);
+            }
+            if ribbon.settings_speed_up_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsSpeedUp);
+            }
+            if ribbon.settings_dock_left_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsDock(DockSide::Left));
+            }
+            if ribbon.settings_dock_right_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsDock(DockSide::Right));
+            }
+            if ribbon.settings_width_down_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsWidthDown);
+            }
+            if ribbon.settings_width_up_rect.is_some_and(|r| r.contains(point)) {
+                return Some(HitTarget::SettingsWidthUp);
+            }
+            return None;
+        }
+    }
     if context_chip_hit(ribbon, point) {
         Some(HitTarget::ContextChip)
+    } else if ribbon.privacy_badge_rect.is_some_and(|r| r.contains(point)) {
+        Some(HitTarget::PrivacyBadge)
     } else if let Some(ctrl) = ribbon_control_at(lw, point) {
         Some(HitTarget::Ribbon(ctrl))
     } else if ribbon.speed_down_rect.is_some_and(|r| r.contains(point)) {
@@ -121,10 +169,13 @@ pub(crate) fn hit_target_at(
 }
 
 /// Whether pressing the primary mouse button at `point` (when no control was
-/// hit) should engage steering. Clicking dead space in the ribbon header or
-/// inside the bottom-left status pill must never trigger stray zooming.
+/// hit) should engage steering. Clicking dead space in the ribbon header,
+/// inside the bottom-left status pill, or inside an open settings popover must
+/// never trigger stray zooming.
 pub(crate) fn is_steering_point(ribbon: &RibbonCache, point: Point) -> bool {
-    point.y >= RIBBON_H && !ribbon.pill_rect.is_some_and(|r| r.contains(point))
+    point.y >= RIBBON_H
+        && !ribbon.pill_rect.is_some_and(|r| r.contains(point))
+        && !ribbon.settings_panel_rect.is_some_and(|r| r.contains(point))
 }
 
 /// Cursor icon appropriate for `point` when steering is disengaged.
@@ -136,6 +187,8 @@ pub(crate) fn cursor_role_at(
 ) -> CursorRole {
     if hit_target_at(visible, lw, ribbon, point).is_some() {
         CursorRole::Pointer
+    } else if ribbon.settings_panel_rect.is_some() {
+        CursorRole::Default
     } else if visible && is_steering_point(ribbon, point) {
         CursorRole::Crosshair
     } else {
@@ -144,14 +197,14 @@ pub(crate) fn cursor_role_at(
 }
 
 fn context_chip_rect(lw: f64, width: f64) -> Option<Rect> {
-    let x1 = close_button_rect(lw).x0 - 8.0;
+    let x1 = settings_button_rect(lw).x0 - 8.0;
     let x0 = x1 - width;
     // Never overlap the left-side toolbar controls on narrow columns.
     (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 6.0, x1, 32.0))
 }
 
-fn toolbar_notice_rect(lw: f64, chip_x0: Option<f64>, width: f64) -> Option<Rect> {
-    let x1 = chip_x0.unwrap_or(close_button_rect(lw).x0) - 8.0;
+fn toolbar_badge_rect(lw: f64, right_x: f64, width: f64) -> Option<Rect> {
+    let x1 = right_x.min(settings_button_rect(lw).x0) - 8.0;
     let x0 = x1 - width;
     (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 7.0, x1, 31.0))
 }
@@ -167,11 +220,20 @@ fn target_tooltip(target: HitTarget) -> Option<&'static str> {
         HitTarget::Ribbon(RibbonControl::Collapse) => Some("Collapse to edge"),
         HitTarget::Ribbon(RibbonControl::Copy) => Some("Copy typed text"),
         HitTarget::Ribbon(RibbonControl::CaptureContext) => Some("Capture selection as context"),
+        HitTarget::Ribbon(RibbonControl::Settings) => Some("Quick settings"),
         HitTarget::Ribbon(RibbonControl::Close) => Some("Quit keyb"),
         HitTarget::ContextChip => Some("Click: preview \u{00B7} Right-click: clear"),
+        HitTarget::PrivacyBadge => Some("Word learning paused \u{00B7} click for settings"),
         HitTarget::SpeedDown => Some("Slower (\u{2212}0.5 b/s \u{00B7} scroll)"),
         HitTarget::SpeedUp => Some("Faster (+0.5 b/s \u{00B7} scroll)"),
-        HitTarget::Handle => None,
+        HitTarget::SettingsToggleAdaptive
+        | HitTarget::SettingsToggleLearning
+        | HitTarget::SettingsSpeedDown
+        | HitTarget::SettingsSpeedUp
+        | HitTarget::SettingsDock(_)
+        | HitTarget::SettingsWidthDown
+        | HitTarget::SettingsWidthUp
+        | HitTarget::Handle => None,
     }
 }
 
@@ -181,11 +243,13 @@ fn target_rect(target: HitTarget, lw: f64, ribbon: &RibbonCache) -> Option<Rect>
         HitTarget::Ribbon(RibbonControl::Collapse) => Some(collapse_button_rect()),
         HitTarget::Ribbon(RibbonControl::Copy) => Some(copy_button_rect()),
         HitTarget::Ribbon(RibbonControl::CaptureContext) => Some(capture_button_rect()),
+        HitTarget::Ribbon(RibbonControl::Settings) => Some(settings_button_rect(lw)),
         HitTarget::Ribbon(RibbonControl::Close) => Some(close_button_rect(lw)),
         HitTarget::ContextChip => ribbon.chip_rect,
+        HitTarget::PrivacyBadge => ribbon.privacy_badge_rect,
         HitTarget::SpeedDown => ribbon.speed_down_rect,
         HitTarget::SpeedUp => ribbon.speed_up_rect,
-        HitTarget::Handle => None,
+        _ => None,
     }
 }
 
@@ -252,6 +316,10 @@ pub(crate) struct ChromeView<'a> {
     pub ctx: CtxView<'a>,
     pub notice: Option<NoticeView<'a>>,
     pub hover: Option<HitTarget>,
+    pub settings_open: bool,
+    pub show_onboarding: bool,
+    pub dock_side: DockSide,
+    pub column_width_px: u32,
 }
 
 pub(crate) struct PanelView<'a> {
@@ -278,10 +346,22 @@ pub(crate) struct RibbonCache {
     pending_glyphs: Vec<Glyph>,
     /// Hit rect of the ctx chip, refreshed every frame (`None` = no chip).
     chip_rect: Option<Rect>,
+    /// Hit rect of the toolbar privacy-paused badge (`None` = learning active).
+    privacy_badge_rect: Option<Rect>,
     /// Hit rects for the bottom-left status pill and its `−`/`+` speed buttons.
     pill_rect: Option<Rect>,
     speed_down_rect: Option<Rect>,
     speed_up_rect: Option<Rect>,
+    /// Hit rects for the in-canvas quick settings popover (`None` when closed).
+    settings_panel_rect: Option<Rect>,
+    settings_adaptive_rect: Option<Rect>,
+    settings_learning_rect: Option<Rect>,
+    settings_speed_down_rect: Option<Rect>,
+    settings_speed_up_rect: Option<Rect>,
+    settings_dock_left_rect: Option<Rect>,
+    settings_dock_right_rect: Option<Rect>,
+    settings_width_down_rect: Option<Rect>,
+    settings_width_up_rect: Option<Rect>,
     /// Sanitized, wrapped, and laid-out panel lines, keyed by inputs so an
     /// open panel does no string cloning or glyph shaping per frame.
     panel_body: String,
@@ -296,9 +376,23 @@ pub(crate) struct RibbonCache {
 impl RibbonCache {
     pub(crate) fn clear_interactive(&mut self) {
         self.chip_rect = None;
+        self.privacy_badge_rect = None;
         self.pill_rect = None;
         self.speed_down_rect = None;
         self.speed_up_rect = None;
+        self.clear_settings();
+    }
+
+    pub(crate) fn clear_settings(&mut self) {
+        self.settings_panel_rect = None;
+        self.settings_adaptive_rect = None;
+        self.settings_learning_rect = None;
+        self.settings_speed_down_rect = None;
+        self.settings_speed_up_rect = None;
+        self.settings_dock_left_rect = None;
+        self.settings_dock_right_rect = None;
+        self.settings_width_down_rect = None;
+        self.settings_width_up_rect = None;
     }
 }
 
@@ -771,16 +865,26 @@ pub fn build(
         })
         .draw(Fill::NonZero, glyphs.into_iter());
 
-    // Collapse button beside reset. Since the keyboard is attached to the
-    // right edge, the chevron points toward that edge and the collapsed tab.
+    // Collapse button beside reset. Chevron points toward the docked edge.
     let btn = collapse_button_rect();
     let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Collapse));
     draw_toolbar_button_bg(scene, t, btn, hovered, ButtonTone::Neutral);
     let collapse_px = (btn.height() * 0.72) as f32;
-    let collapse_label = if fonts.has_glyph('\u{203A}') {
-        "\u{203A}" // ›
-    } else {
-        ">"
+    let collapse_label = match chrome.dock_side {
+        DockSide::Right => {
+            if fonts.has_glyph('\u{203A}') {
+                "\u{203A}" // ›
+            } else {
+                ">"
+            }
+        }
+        DockSide::Left => {
+            if fonts.has_glyph('\u{2039}') {
+                "\u{2039}" // ‹
+            } else {
+                "<"
+            }
+        }
     };
     let (glyphs, adv) = fonts.layout(collapse_label, collapse_px);
     scene
@@ -870,6 +974,38 @@ pub fn build(
         })
         .draw(Fill::NonZero, glyphs.into_iter());
 
+    // Settings button beside Close: three horizontal slider tracks with knobs
+    // drawn as crisp vectors (never depends on system font icon coverage).
+    let btn = settings_button_rect(lw);
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Settings));
+    let settings_tone = if chrome.settings_open {
+        ButtonTone::Active
+    } else {
+        ButtonTone::Neutral
+    };
+    draw_toolbar_button_bg(scene, t, btn, hovered, settings_tone);
+    let slider_ink = if chrome.settings_open {
+        Color::from_rgb8(0x93, 0xC5, 0xFD)
+    } else if hovered {
+        Color::from_rgb8(0xF8, 0xFA, 0xFF)
+    } else {
+        Color::from_rgb8(0xD8, 0xDC, 0xE8)
+    };
+    for (dy, knob_frac) in [(-5.0, 0.32), (0.0, 0.70), (5.0, 0.42)] {
+        let y = btn.center().y + dy;
+        let x0 = btn.x0 + 6.5;
+        let x1 = btn.x1 - 6.5;
+        scene.stroke(
+            &Stroke::new(1.5).with_caps(Cap::Round),
+            t,
+            slider_ink.with_alpha(0.75),
+            None,
+            &Line::new((x0, y), (x1, y)),
+        );
+        let kx = x0 + (x1 - x0) * knob_frac;
+        scene.fill(Fill::NonZero, t, slider_ink, None, &Circle::new((kx, y), 2.1));
+    }
+
     // Close button at top-right. Unlike collapse, this exits keyb and removes
     // its native surface completely.
     let btn = close_button_rect(lw);
@@ -893,10 +1029,14 @@ pub fn build(
         })
         .draw(Fill::NonZero, glyphs.into_iter());
 
+    // Track the rightmost occupied x in the toolbar so badges sit cleanly side-by-side.
+    let mut right_edge = settings_button_rect(lw).x0;
+
     // Context chip (SPEC §6.8): while a captured block is active and fits
-    // without overlapping left controls, show its size left of Close — lit
+    // without overlapping left controls, show its size left of Settings — lit
     // while the preview panel is up.
     if let Some((rect, glyphs)) = chip_draw {
+        right_edge = rect.x0;
         let lit = ctx_view.panel.is_some();
         let chip_hover = hover == Some(HitTarget::ContextChip);
         let fill_alpha = if lit {
@@ -933,13 +1073,51 @@ pub fn build(
             .draw(Fill::NonZero, glyphs.into_iter());
     }
 
+    // Privacy-paused indicator (SPEC §9): visible whenever word learning is
+    // paused so users know at a glance nothing typed is being persisted.
+    ribbon.privacy_badge_rect = None;
+    if engine.learning_enabled() == Some(false) {
+        let priv_px = 12.0f32;
+        let (glyphs, adv) = fonts.layout("Private", priv_px);
+        if let Some(rect) = toolbar_badge_rect(lw, right_edge, adv as f64 + 14.0) {
+            right_edge = rect.x0;
+            ribbon.privacy_badge_rect = Some(rect);
+            let is_hov = hover == Some(HitTarget::PrivacyBadge);
+            let rr = RoundedRect::from_rect(rect, 6.0);
+            scene.fill(
+                Fill::NonZero,
+                t,
+                Color::from_rgba8(0x3B, 0x24, 0x0B, if is_hov { 240 } else { 210 }),
+                None,
+                &rr,
+            );
+            scene.stroke(
+                &Stroke::new(1.0),
+                t,
+                Color::from_rgba8(0xFB, 0xBF, 0x24, if is_hov { 190 } else { 130 }),
+                None,
+                &rr,
+            );
+            scene
+                .draw_glyphs(&fonts.font)
+                .font_size(priv_px)
+                .transform(
+                    t * Affine::translate((
+                        rect.x0 + 7.0,
+                        rect.center().y + priv_px as f64 * 0.35,
+                    )),
+                )
+                .brush(Color::from_rgb8(0xFD, 0xE6, 0x8A))
+                .draw(Fill::NonZero, glyphs.into_iter());
+        }
+    }
+
     // Transient toolbar confirmation badge (e.g. copy count or reset), placed
-    // left of the ctx chip or Close when there is room.
+    // left of any active badges when there is room.
     if let Some(notice) = &chrome.notice {
         let notice_px = 12.0f32;
         let (glyphs, adv) = fonts.layout(notice.text, notice_px);
-        if let Some(rect) = toolbar_notice_rect(lw, ribbon.chip_rect.map(|r| r.x0), adv as f64 + 14.0)
-        {
+        if let Some(rect) = toolbar_badge_rect(lw, right_edge, adv as f64 + 14.0) {
             let rr = RoundedRect::from_rect(rect, 6.0);
             let (fill, edge, ink) = if notice.success {
                 (
@@ -968,6 +1146,18 @@ pub fn build(
                 .brush(ink)
                 .draw(Fill::NonZero, glyphs.into_iter());
         }
+    }
+
+    // Non-blocking first-time onboarding hint: shown only before the user has
+    // steered for the first time, with empty text and no overlay open. Clicks
+    // pass straight through to steering.
+    if chrome.show_onboarding
+        && !input.engaged
+        && !chrome.settings_open
+        && ctx_view.panel.is_none()
+        && engine.committed_syms().is_empty()
+    {
+        draw_onboarding_hint(scene, fonts, t, lw);
     }
 
     // Context preview / error panel (SPEC §6.8): overlays the canvas without
@@ -1050,7 +1240,16 @@ pub fn build(
 
     // Model + interactive speed status pill, bottom-left (translucent backdrop
     // keeps it readable over any box fill on both Wayland and X11).
-    let model_label = engine.model_status_label();
+    let model_status = engine.model_status();
+    let (model_label, dot_color, load_progress) = match &model_status {
+        ModelStatus::Llm => ("LLM", Color::from_rgb8(0x4A, 0xDE, 0x80), None),
+        ModelStatus::Ppm => ("PPM", Color::from_rgb8(0xFB, 0xBF, 0x24), None),
+        ModelStatus::Loading { detail, progress } => (
+            detail.as_str(),
+            Color::from_rgb8(0x7A, 0xA2, 0xF7),
+            *progress,
+        ),
+    };
     let status_text = status_pill_text(model_label, engine.speed_bits, engine.params.adaptive_speed);
     let status_px = 12.0f32;
     let (glyphs, adv) = fonts.layout(&status_text, status_px);
@@ -1077,6 +1276,18 @@ pub fn build(
         None,
         &pill,
     );
+    if let Some(frac) = load_progress {
+        let bar_w = ((pill_x1 - pill_x0 - 8.0) * frac.clamp(0.0, 1.0) as f64).max(0.0);
+        if bar_w > 0.5 {
+            scene.fill(
+                Fill::NonZero,
+                t,
+                Color::from_rgba8(0x7A, 0xA2, 0xF7, 195),
+                None,
+                &RoundedRect::new(pill_x0 + 4.0, pill_y1 - 3.5, pill_x0 + 4.0 + bar_w, pill_y1 - 1.2, 1.0),
+            );
+        }
+    }
     scene.stroke(
         &Stroke::new(1.0),
         t,
@@ -1084,11 +1295,6 @@ pub fn build(
         None,
         &pill,
     );
-    let dot_color = if model_label == "LLM" {
-        Color::from_rgb8(0x4A, 0xDE, 0x80)
-    } else {
-        Color::from_rgb8(0xFB, 0xBF, 0x24)
-    };
     scene.fill(
         Fill::NonZero,
         t,
@@ -1164,9 +1370,28 @@ pub fn build(
         ribbon.speed_up_rect = None;
     }
 
-    // Floating hover tooltip (only while disengaged and no preview/error panel
-    // is open, so typing is never obstructed).
-    if ctx_view.panel.is_none() {
+    // In-canvas quick settings popover (drawn over canvas & status pill).
+    if chrome.settings_open {
+        draw_settings_popover(
+            scene,
+            ribbon,
+            engine,
+            fonts,
+            t,
+            lw,
+            lh,
+            hover,
+            chrome.dock_side,
+            chrome.column_width_px,
+            &model_status,
+        );
+    } else {
+        ribbon.clear_settings();
+    }
+
+    // Floating hover tooltip (only while disengaged and no overlay panel is
+    // open, so typing and popover rows are never obstructed).
+    if ctx_view.panel.is_none() && !chrome.settings_open {
         if let Some(target) = hover {
             if let (Some(tip), Some(anchor)) = (target_tooltip(target), target_rect(target, lw, ribbon))
             {
@@ -1209,9 +1434,430 @@ pub fn build(
     }
 }
 
+/// Compact click-through quick-start hint shown before the user's first drag.
+fn draw_onboarding_hint(scene: &mut Scene, fonts: &FontAssets, t: Affine, lw: f64) {
+    let x0 = 12.0;
+    let w = (lw - 24.0).clamp(180.0, 348.0);
+    let y0 = RIBBON_H + 14.0;
+    let h = 76.0;
+    let card = RoundedRect::new(x0, y0, x0 + w, y0 + h, 9.0);
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgba8(0x0B, 0x0E, 0x18, 224),
+        None,
+        &card,
+    );
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, 105),
+        None,
+        &card,
+    );
+
+    let title_px = 12.5f32;
+    let body_px = 12.0f32;
+    let (title_g, _) = fonts.layout("Quick start", title_px);
+    scene
+        .draw_glyphs(&fonts.font)
+        .font_size(title_px)
+        .transform(t * Affine::translate((x0 + 12.0, y0 + 22.0)))
+        .brush(Color::from_rgb8(0x7A, 0xA2, 0xF7))
+        .draw(Fill::NonZero, title_g.into_iter());
+
+    let line1 = if w < 280.0 {
+        "Hold & drag right to write"
+    } else {
+        "Hold left button & drag right of line to write"
+    };
+    let line2 = if w < 280.0 {
+        "Drag left to undo \u{00B7} Scroll speed"
+    } else {
+        "Drag left of line to undo \u{00B7} Scroll to adjust speed"
+    };
+    for (idx, text) in [line1, line2].iter().enumerate() {
+        let (g, _) = fonts.layout(text, body_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(body_px)
+            .transform(t * Affine::translate((x0 + 12.0, y0 + 43.0 + idx as f64 * 19.0)))
+            .brush(Color::from_rgb8(0xC8, 0xD0, 0xE6))
+            .draw(Fill::NonZero, g.into_iter());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_popover(
+    scene: &mut Scene,
+    ribbon: &mut RibbonCache,
+    engine: &Engine,
+    fonts: &FontAssets,
+    t: Affine,
+    lw: f64,
+    lh: f64,
+    hover: Option<HitTarget>,
+    dock_side: DockSide,
+    column_width_px: u32,
+    model_status: &ModelStatus,
+) {
+    ribbon.clear_settings();
+    let has_learning = engine.learning_enabled().is_some();
+    let row_h = 34.0;
+    let rows = if has_learning { 5 } else { 4 };
+    let header_h = 36.0;
+    let footer_h = 28.0;
+    let panel_h = (header_h + rows as f64 * row_h + footer_h + 10.0).min((lh - TOOLBAR_H - 16.0).max(120.0));
+    let panel_w = (lw - 16.0).clamp(196.0, 316.0);
+    let x1 = lw - 8.0;
+    let x0 = (x1 - panel_w).max(8.0);
+    let y0 = TOOLBAR_H + 6.0;
+    let y1 = y0 + panel_h;
+    let panel_rect = Rect::new(x0, y0, x1, y1);
+    ribbon.settings_panel_rect = Some(panel_rect);
+
+    let card = RoundedRect::from_rect(panel_rect, 10.0);
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgba8(0x0B, 0x0E, 0x17, 246),
+        None,
+        &card,
+    );
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, 105),
+        None,
+        &card,
+    );
+
+    // Header: "Settings" + live backend tag.
+    let hdr_px = 14.0f32;
+    let (hdr_g, _) = fonts.layout("Settings", hdr_px);
+    scene
+        .draw_glyphs(&fonts.font)
+        .font_size(hdr_px)
+        .transform(t * Affine::translate((x0 + 14.0, y0 + 24.0)))
+        .brush(Color::from_rgb8(0xF0, 0xF4, 0xFF))
+        .draw(Fill::NonZero, hdr_g.into_iter());
+
+    let (status_tag, status_col) = match model_status {
+        ModelStatus::Llm => ("LLM active", Color::from_rgb8(0x86, 0xEF, 0xAC)),
+        ModelStatus::Ppm => ("PPM fallback", Color::from_rgb8(0xFD, 0xE6, 0x8A)),
+        ModelStatus::Loading { detail, .. } => (detail.as_str(), Color::from_rgb8(0x93, 0xC5, 0xFD)),
+    };
+    let tag_px = 11.5f32;
+    let (tag_g, tag_adv) = fonts.layout(status_tag, tag_px);
+    scene
+        .draw_glyphs(&fonts.font)
+        .font_size(tag_px)
+        .transform(t * Affine::translate((x1 - 14.0 - tag_adv as f64, y0 + 23.0)))
+        .brush(status_col)
+        .draw(Fill::NonZero, tag_g.into_iter());
+
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 18),
+        None,
+        &Line::new((x0 + 10.0, y0 + header_h), (x1 - 10.0, y0 + header_h)),
+    );
+
+    let mut ry = y0 + header_h + 4.0;
+    let label_px = 12.5f32;
+    let minus_label = if fonts.has_glyph('\u{2212}') {
+        "\u{2212}"
+    } else {
+        "-"
+    };
+
+    // Row 1: Adaptive speed toggle
+    {
+        let (g, _) = fonts.layout("Adaptive speed", label_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(label_px)
+            .transform(t * Affine::translate((x0 + 14.0, ry + row_h / 2.0 + 4.0)))
+            .brush(Color::from_rgb8(0xD8, 0xDE, 0xEE))
+            .draw(Fill::NonZero, g.into_iter());
+
+        let sw_rect = Rect::new(x1 - 54.0, ry + 6.0, x1 - 14.0, ry + row_h - 6.0);
+        ribbon.settings_adaptive_rect = Some(sw_rect);
+        draw_toggle_switch(
+            scene,
+            t,
+            sw_rect,
+            engine.params.adaptive_speed,
+            hover == Some(HitTarget::SettingsToggleAdaptive),
+            Color::from_rgb8(0x7A, 0xA2, 0xF7),
+        );
+        ry += row_h;
+    }
+
+    // Row 2: Steering speed stepper
+    {
+        let (g, _) = fonts.layout("Speed", label_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(label_px)
+            .transform(t * Affine::translate((x0 + 14.0, ry + row_h / 2.0 + 4.0)))
+            .brush(Color::from_rgb8(0xD8, 0xDE, 0xEE))
+            .draw(Fill::NonZero, g.into_iter());
+
+        let up_rect = Rect::new(x1 - 36.0, ry + 6.0, x1 - 14.0, ry + row_h - 6.0);
+        let down_rect = Rect::new(x1 - 116.0, ry + 6.0, x1 - 94.0, ry + row_h - 6.0);
+        ribbon.settings_speed_down_rect = Some(down_rect);
+        ribbon.settings_speed_up_rect = Some(up_rect);
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            down_rect,
+            minus_label,
+            hover == Some(HitTarget::SettingsSpeedDown),
+            false,
+        );
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            up_rect,
+            "+",
+            hover == Some(HitTarget::SettingsSpeedUp),
+            false,
+        );
+        let val = format!("{:.1}", engine.speed_bits);
+        let (vg, vadv) = fonts.layout(&val, 12.5);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(12.5)
+            .transform(t * Affine::translate((
+                (down_rect.x1 + up_rect.x0) / 2.0 - vadv as f64 / 2.0,
+                ry + row_h / 2.0 + 4.5,
+            )))
+            .brush(Color::from_rgb8(0xEC, 0xF0, 0xFA))
+            .draw(Fill::NonZero, vg.into_iter());
+        ry += row_h;
+    }
+
+    // Row 3 (optional): Privacy / Learn my words toggle
+    if let Some(enabled) = engine.learning_enabled() {
+        let (g, _) = fonts.layout("Learn my words", label_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(label_px)
+            .transform(t * Affine::translate((x0 + 14.0, ry + row_h / 2.0 + 4.0)))
+            .brush(Color::from_rgb8(0xD8, 0xDE, 0xEE))
+            .draw(Fill::NonZero, g.into_iter());
+
+        let sw_rect = Rect::new(x1 - 54.0, ry + 6.0, x1 - 14.0, ry + row_h - 6.0);
+        ribbon.settings_learning_rect = Some(sw_rect);
+        draw_toggle_switch(
+            scene,
+            t,
+            sw_rect,
+            enabled,
+            hover == Some(HitTarget::SettingsToggleLearning),
+            Color::from_rgb8(0x4A, 0xDE, 0x80),
+        );
+        ry += row_h;
+    }
+
+    // Row 4: Dock edge (Left / Right)
+    {
+        let (g, _) = fonts.layout("Dock edge", label_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(label_px)
+            .transform(t * Affine::translate((x0 + 14.0, ry + row_h / 2.0 + 4.0)))
+            .brush(Color::from_rgb8(0xD8, 0xDE, 0xEE))
+            .draw(Fill::NonZero, g.into_iter());
+
+        let right_rect = Rect::new(x1 - 62.0, ry + 6.0, x1 - 14.0, ry + row_h - 6.0);
+        let left_rect = Rect::new(x1 - 114.0, ry + 6.0, x1 - 66.0, ry + row_h - 6.0);
+        ribbon.settings_dock_left_rect = Some(left_rect);
+        ribbon.settings_dock_right_rect = Some(right_rect);
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            left_rect,
+            "Left",
+            hover == Some(HitTarget::SettingsDock(DockSide::Left)),
+            dock_side == DockSide::Left,
+        );
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            right_rect,
+            "Right",
+            hover == Some(HitTarget::SettingsDock(DockSide::Right)),
+            dock_side == DockSide::Right,
+        );
+        ry += row_h;
+    }
+
+    // Row 5: Column width stepper
+    {
+        let (g, _) = fonts.layout("Width", label_px);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(label_px)
+            .transform(t * Affine::translate((x0 + 14.0, ry + row_h / 2.0 + 4.0)))
+            .brush(Color::from_rgb8(0xD8, 0xDE, 0xEE))
+            .draw(Fill::NonZero, g.into_iter());
+
+        let up_rect = Rect::new(x1 - 36.0, ry + 6.0, x1 - 14.0, ry + row_h - 6.0);
+        let down_rect = Rect::new(x1 - 116.0, ry + 6.0, x1 - 94.0, ry + row_h - 6.0);
+        ribbon.settings_width_down_rect = Some(down_rect);
+        ribbon.settings_width_up_rect = Some(up_rect);
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            down_rect,
+            minus_label,
+            hover == Some(HitTarget::SettingsWidthDown),
+            false,
+        );
+        draw_mini_button(
+            scene,
+            fonts,
+            t,
+            up_rect,
+            "+",
+            hover == Some(HitTarget::SettingsWidthUp),
+            false,
+        );
+        let val = format!("{column_width_px}px");
+        let (vg, vadv) = fonts.layout(&val, 11.5);
+        scene
+            .draw_glyphs(&fonts.font)
+            .font_size(11.5)
+            .transform(t * Affine::translate((
+                (down_rect.x1 + up_rect.x0) / 2.0 - vadv as f64 / 2.0,
+                ry + row_h / 2.0 + 4.0,
+            )))
+            .brush(Color::from_rgb8(0xEC, 0xF0, 0xFA))
+            .draw(Fill::NonZero, vg.into_iter());
+        ry += row_h;
+    }
+
+    // Footer hint showing where custom instructions live.
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 14),
+        None,
+        &Line::new((x0 + 10.0, ry + 2.0), (x1 - 10.0, ry + 2.0)),
+    );
+    let foot_px = 10.5f32;
+    let foot_text = if panel_w < 260.0 {
+        "~/.config/keyb/instructions.txt"
+    } else {
+        "Prompt: ~/.config/keyb/instructions.txt"
+    };
+    let (fg, _) = fonts.layout(foot_text, foot_px);
+    scene
+        .draw_glyphs(&fonts.font)
+        .font_size(foot_px)
+        .transform(t * Affine::translate((x0 + 14.0, ry + 19.0)))
+        .brush(Color::from_rgb8(0x7A, 0x84, 0xA0))
+        .draw(Fill::NonZero, fg.into_iter());
+}
+
+fn draw_toggle_switch(
+    scene: &mut Scene,
+    t: Affine,
+    rect: Rect,
+    on: bool,
+    hovered: bool,
+    on_color: Color,
+) {
+    let radius = rect.height() / 2.0;
+    let track = RoundedRect::from_rect(rect, radius);
+    let fill = if on {
+        on_color.with_alpha(if hovered { 0.95 } else { 0.78 })
+    } else {
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, if hovered { 54 } else { 30 })
+    };
+    scene.fill(Fill::NonZero, t, fill, None, &track);
+    if hovered {
+        scene.stroke(
+            &Stroke::new(1.0),
+            t,
+            Color::from_rgba8(0xFF, 0xFF, 0xFF, 110),
+            None,
+            &track,
+        );
+    }
+    let knob_r = radius - 3.0;
+    let kx = if on {
+        rect.x1 - radius
+    } else {
+        rect.x0 + radius
+    };
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgb8(0xF8, 0xFA, 0xFF),
+        None,
+        &Circle::new((kx, rect.center().y), knob_r),
+    );
+}
+
+fn draw_mini_button(
+    scene: &mut Scene,
+    fonts: &FontAssets,
+    t: Affine,
+    rect: Rect,
+    label: &str,
+    hovered: bool,
+    active: bool,
+) {
+    let rr = RoundedRect::from_rect(rect, 5.0);
+    let fill = if active {
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, if hovered { 115 } else { 88 })
+    } else {
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, if hovered { 52 } else { 22 })
+    };
+    scene.fill(Fill::NonZero, t, fill, None, &rr);
+    if active || hovered {
+        scene.stroke(
+            &Stroke::new(1.0),
+            t,
+            if active {
+                Color::from_rgba8(0x93, 0xC5, 0xFD, 165)
+            } else {
+                Color::from_rgba8(0xFF, 0xFF, 0xFF, 96)
+            },
+            None,
+            &rr,
+        );
+    }
+    let px = 11.5f32;
+    let (g, adv) = fonts.layout(label, px);
+    scene
+        .draw_glyphs(&fonts.font)
+        .font_size(px)
+        .transform(t * Affine::translate((
+            rect.center().x - adv as f64 / 2.0,
+            rect.center().y + px as f64 * 0.35,
+        )))
+        .brush(if active || hovered {
+            Color::from_rgb8(0xF8, 0xFA, 0xFF)
+        } else {
+            Color::from_rgb8(0xC8, 0xD0, 0xE6)
+        })
+        .draw(Fill::NonZero, g.into_iter());
+}
+
 #[derive(Clone, Copy)]
 enum ButtonTone {
     Neutral,
+    Active,
     Success,
     Danger,
 }
@@ -1225,6 +1871,14 @@ fn draw_toolbar_button_bg(
 ) {
     let rr = RoundedRect::from_rect(btn, 6.0);
     let (fill, stroke) = match (tone, hovered) {
+        (ButtonTone::Active, true) => (
+            Color::from_rgba8(0x7A, 0xA2, 0xF7, 92),
+            Some(Color::from_rgba8(0x93, 0xC5, 0xFD, 180)),
+        ),
+        (ButtonTone::Active, false) => (
+            Color::from_rgba8(0x7A, 0xA2, 0xF7, 68),
+            Some(Color::from_rgba8(0x93, 0xC5, 0xFD, 145)),
+        ),
         (ButtonTone::Success, true) => (
             Color::from_rgba8(0x4A, 0xDE, 0x80, 68),
             Some(Color::from_rgba8(0x86, 0xEF, 0xAC, 170)),
@@ -1250,8 +1904,8 @@ fn draw_toolbar_button_bg(
     }
 }
 
-/// Collapsed state: the small edge tab, with a left accent bar and centered
-/// chevron hinting "click to open". No engine data needed.
+/// Collapsed state: the small edge tab, with an inner-edge accent bar and
+/// centered chevron hinting "click to open". No engine data needed.
 ///
 /// The surface itself is opaque (vello presents with no alpha), so a rounded
 /// tab would leave the dark clear color showing in the corners. Instead fill
@@ -1262,6 +1916,7 @@ pub fn build_handle(
     lw: f64,
     lh: f64,
     scale: f64,
+    dock_side: DockSide,
     hovered: bool,
 ) {
     let t = Affine::scale(scale);
@@ -1276,20 +1931,37 @@ pub fn build_handle(
         None,
         &Rect::new(0.0, 0.0, lw, lh),
     );
-    // Crisp left-edge accent stripe so the collapsed tab stands out clearly
+    // Crisp inner-edge accent stripe so the collapsed tab stands out clearly
     // against dark desktop windows.
+    let stripe_rect = match dock_side {
+        DockSide::Right => Rect::new(0.0, 0.0, 3.0, lh),
+        DockSide::Left => Rect::new((lw - 3.0).max(0.0), 0.0, lw, lh),
+    };
     scene.fill(
         Fill::NonZero,
         t,
         Color::from_rgba8(0x7A, 0xA2, 0xF7, if hovered { 245 } else { 165 }),
         None,
-        &Rect::new(0.0, 0.0, 3.0, lh),
+        &stripe_rect,
     );
     let font_px = (lw * 0.7) as f32;
-    let handle_label = if fonts.has_glyph('\u{2039}') {
-        "\u{2039}" // ‹
-    } else {
-        "<"
+    let (handle_label, dx) = match dock_side {
+        DockSide::Right => (
+            if fonts.has_glyph('\u{2039}') {
+                "\u{2039}" // ‹
+            } else {
+                "<"
+            },
+            1.0,
+        ),
+        DockSide::Left => (
+            if fonts.has_glyph('\u{203A}') {
+                "\u{203A}" // ›
+            } else {
+                ">"
+            },
+            -1.0,
+        ),
     };
     let (glyphs, adv) = fonts.layout(handle_label, font_px);
     scene
@@ -1297,7 +1969,7 @@ pub fn build_handle(
         .font_size(font_px)
         .transform(
             t * Affine::translate((
-                lw / 2.0 - adv as f64 / 2.0 + 1.0,
+                lw / 2.0 - adv as f64 / 2.0 + dx,
                 lh / 2.0 + font_px as f64 * 0.35,
             )),
         )
@@ -1423,10 +2095,11 @@ mod tests {
         box_label_baseline, box_left_edges, capture_button_rect, close_button_rect,
         collapse_button_rect, context_chip_hit, context_chip_rect, copy_button_rect,
         cursor_role_at, hit_target_at, is_steering_point, reset_button_rect, ribbon_control_at,
-        ribbon_text_rect, sanitize_panel_text, toolbar_notice_rect, wrap_panel_text, CursorRole,
-        HitTarget, RibbonCache, RibbonControl, LABEL_PAD, MIN_CANVAS_W, RIBBON_TEXT_X,
+        ribbon_text_rect, sanitize_panel_text, settings_button_rect, toolbar_badge_rect,
+        wrap_panel_text, CursorRole, HitTarget, RibbonCache, RibbonControl, LABEL_PAD,
+        MIN_CANVAS_W, RIBBON_TEXT_X,
     };
-    use crate::{RIBBON_H, TOOLBAR_H};
+    use crate::{DockSide, RIBBON_H, TOOLBAR_H};
     use vello::kurbo::{Point, Rect};
 
     const LW: f64 = 620.0;
@@ -1438,8 +2111,9 @@ mod tests {
             let collapse = collapse_button_rect();
             let copy = copy_button_rect();
             let capture = capture_button_rect();
+            let settings = settings_button_rect(lw);
             let close = close_button_rect(lw);
-            for button in [reset, collapse, copy, capture, close] {
+            for button in [reset, collapse, copy, capture, settings, close] {
                 assert!(button.x0 >= 0.0 && button.x1 <= lw, "within canvas width");
                 assert!(
                     button.y0 >= 0.0 && button.y1 <= TOOLBAR_H,
@@ -1449,7 +2123,8 @@ mod tests {
             assert!(reset.x1 < collapse.x0, "left controls do not overlap");
             assert!(collapse.x1 < copy.x0, "copy is separate from collapse");
             assert!(copy.x1 < capture.x0, "capture is separate from copy");
-            assert!(capture.x1 < close.x0, "close is separate on the right");
+            assert!(capture.x1 < settings.x0, "settings is separate from capture");
+            assert!(settings.x1 < close.x0, "close is separate from settings");
             assert!(reset.x0 < lw * 0.2, "reset is anchored to the left");
             assert!(close.x1 > lw * 0.8, "close is anchored to the right");
         }
@@ -1460,15 +2135,46 @@ mod tests {
         assert_eq!(text_row.x1, LW - RIBBON_TEXT_X);
 
         let chip = context_chip_rect(LW, 64.0).expect("chip fits on default column");
-        assert!(chip.x1 < close_button_rect(LW).x0);
+        assert!(chip.x1 < settings_button_rect(LW).x0);
         assert!(chip.y1 <= TOOLBAR_H);
-        let notice = toolbar_notice_rect(LW, Some(chip.x0), 90.0)
+        let notice = toolbar_badge_rect(LW, chip.x0, 90.0)
             .expect("toolbar notice fits beside ctx chip on default column");
         assert!(notice.x1 < chip.x0);
         assert!(notice.x0 >= capture_button_rect().x1 + 6.0);
         assert!(
             context_chip_rect(MIN_CANVAS_W, 64.0).is_none(),
             "chip hides rather than overlapping left controls on narrow columns"
+        );
+    }
+
+    #[test]
+    fn settings_popover_intercepts_clicks_and_blocks_steering() {
+        let panel = Rect::new(300.0, 44.0, 612.0, 260.0);
+        let adaptive = Rect::new(558.0, 90.0, 598.0, 112.0);
+        let dock_left = Rect::new(498.0, 190.0, 546.0, 212.0);
+        let ribbon = RibbonCache {
+            settings_panel_rect: Some(panel),
+            settings_adaptive_rect: Some(adaptive),
+            settings_dock_left_rect: Some(dock_left),
+            ..Default::default()
+        };
+
+        assert!(!is_steering_point(&ribbon, Point::new(400.0, 150.0)));
+        assert_eq!(
+            hit_target_at(true, LW, &ribbon, adaptive.center()),
+            Some(HitTarget::SettingsToggleAdaptive)
+        );
+        assert_eq!(
+            hit_target_at(true, LW, &ribbon, dock_left.center()),
+            Some(HitTarget::SettingsDock(DockSide::Left))
+        );
+        assert_eq!(
+            cursor_role_at(true, LW, &ribbon, adaptive.center()),
+            CursorRole::Pointer
+        );
+        assert_eq!(
+            cursor_role_at(true, LW, &ribbon, Point::new(100.0, 300.0)),
+            CursorRole::Default
         );
     }
 

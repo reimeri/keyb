@@ -651,17 +651,28 @@ Transient surface failures are classified explicitly: `Timeout` retries,
   instead disengage steering when the pointer leaves the column (fail-safe
   against a stuck drag). Still open, deferred from M3 to M4.
 
-### 7.4 Settings
+### 7.4 Settings & onboarding
 
-**Not implemented.** There is no settings window; `egui` is not a dependency.
-Runtime configuration today is environment variables and the startup-loaded
-instructions file (§9), plus on-canvas affordances: the scroll wheel adjusts the
-speed cap (clamped to 1–10 bits/s) in both frontends, and `+`/`-` and `Esc`
-additionally work in the winit frontend
-(the layer-shell surface takes no keyboard input by design).
-A separate `egui` window covering model selection,
-speed caps, alphabet, injection backend, and telemetry opt-in remains the plan
-for M4; it must never be visible during typing.
+- **In-canvas quick settings popover**: toggled from the toolbar sliders icon
+  beside Close (never visible while steering; clicking outside dismisses it
+  without engaging steering). Exposes live runtime controls without requiring
+  env vars or restarts: **Adaptive speed** toggle, **Speed** `−`/`+` stepper
+  (clamped to 1–10 bits/s, alongside scroll wheel and bottom-left status pill
+  steppers), **Learn my words** privacy pause toggle (showing an amber
+  `Private` toolbar badge while paused), **Dock edge** (`Left` / `Right`), and
+  **Column width** (`±60 px` live resize), plus a footer pointer to
+  `~/.config/keyb/instructions.txt`.
+- **Non-blocking startup & onboarding**: the keyboard window opens immediately
+  on PPM while the default GGUF downloads/verifies/loads on a background thread
+  (`AsyncProvisionedLm`), showing live progress in the bottom-left status pill
+  and hot-swapping cleanly into the LLM (replaying session commits and any
+  captured context, then refreshing visible box partitions smoothly). Before
+  the user's first steering drag with empty text, a compact click-through
+  **Quick start** hint card explains forward write, left undo, and scroll
+  speed, disappearing permanently once steering begins.
+- A separate `egui` window (covering model selection, data-driven alphabets,
+  injection backend, and TOML config persistence) remains planned for M4;
+  `egui` is not yet a dependency.
 
 ## 8. Text output (keyb-inject)
 
@@ -789,14 +800,14 @@ defaults.
 - `$XDG_STATE_HOME/keyb/last_context.txt` — debug dump of the exact bytes last
   promised to the model as an auxiliary context block (§6.8). Overwritten on
   each successful capture; not read back.
-- **Privacy gaps against the original design**, both open:
+- **Privacy note against the original design**:
   - the user-vocabulary store is a **binary** file, not the plain,
     hand-inspectable text the design promised (it is still user-deletable, and
     deleting it fully resets personalization);
-  - the history toggle is the `KEYB_NO_PERSONALIZE` environment variable, **not
-    surfaced in the main UI**. Since password-type fields cannot be detected
-    reliably, the design's requirement that this toggle be visible rather than
-    buried still stands and is unmet.
+  - pausing persistent vocabulary learning is now surfaced in the UI via the
+    quick settings **Learn my words** toggle (with a visible `Private` badge in
+    the toolbar while paused); `KEYB_NO_PERSONALIZE` still disables
+    personalization at startup.
 - **Session replay logs and persisted adaptive-speed state are not implemented.**
 - The LLM input is the configured static prompt + optional captured context +
   recent committed text (§6.5–6.8). Instructions remain local; nothing leaves

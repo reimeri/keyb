@@ -1,3 +1,17 @@
+/// Live status of the active language model for UI display (SPEC §7.1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelStatus {
+    /// Local LLM is loaded and serving predictions.
+    Llm,
+    /// Running on the built-in PPM fallback model.
+    Ppm,
+    /// Downloading or loading the LLM in the background while PPM serves typing.
+    Loading {
+        detail: String,
+        progress: Option<f32>,
+    },
+}
+
 /// A predictive model over the alphabet (SPEC §6.1).
 ///
 /// M1 note: the interface is synchronous because PPM answers in microseconds.
@@ -57,6 +71,31 @@ pub trait LanguageModel: Send {
         "PPM"
     }
 
+    /// Rich backend status, including background download/load progress when
+    /// the LLM is being provisioned asynchronously.
+    fn status(&self) -> ModelStatus {
+        if self.status_label() == "LLM" {
+            ModelStatus::Llm
+        } else {
+            ModelStatus::Ppm
+        }
+    }
+
+    /// Returns `true` once when a background-loaded model has just hot-swapped
+    /// in, telling the engine to refresh visible tree predictions onto it.
+    fn take_model_upgraded(&mut self) -> bool {
+        false
+    }
+
+    /// Whether persistent user-vocabulary learning is present and enabled
+    /// (`None` when personalization is disabled).
+    fn learning_enabled(&self) -> Option<bool> {
+        None
+    }
+
+    /// Pause or resume persistent user-vocabulary learning (SPEC §9).
+    fn set_learning_enabled(&mut self, _enabled: bool) {}
+
     fn alphabet_len(&self) -> usize;
 }
 
@@ -100,6 +139,22 @@ impl<L: LanguageModel + ?Sized> LanguageModel for Box<L> {
 
     fn status_label(&self) -> &'static str {
         (**self).status_label()
+    }
+
+    fn status(&self) -> ModelStatus {
+        (**self).status()
+    }
+
+    fn take_model_upgraded(&mut self) -> bool {
+        (**self).take_model_upgraded()
+    }
+
+    fn learning_enabled(&self) -> Option<bool> {
+        (**self).learning_enabled()
+    }
+
+    fn set_learning_enabled(&mut self, enabled: bool) {
+        (**self).set_learning_enabled(enabled);
     }
 
     fn alphabet_len(&self) -> usize {

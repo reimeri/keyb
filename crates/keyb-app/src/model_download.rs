@@ -25,15 +25,42 @@ const DEFAULT_ARTIFACT: Artifact<'static> = Artifact {
     sha256: MODEL_SHA256,
 };
 
-pub fn ensure_default_model(path: &Path) -> Result<()> {
-    ensure_model(path, DEFAULT_ARTIFACT, true, MAX_ATTEMPTS)
+/// Progress phases reported while provisioning the managed default GGUF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Downloading { downloaded: u64, total: u64 },
+    Verifying,
 }
 
+#[allow(dead_code)]
+pub fn ensure_default_model(path: &Path) -> Result<()> {
+    ensure_default_model_with_progress(path, |_| {})
+}
+
+pub fn ensure_default_model_with_progress(
+    path: &Path,
+    mut on_status: impl FnMut(DownloadStatus),
+) -> Result<()> {
+    ensure_model_with_progress(path, DEFAULT_ARTIFACT, true, MAX_ATTEMPTS, &mut on_status)
+}
+
+#[cfg(test)]
 fn ensure_model(
     path: &Path,
     artifact: Artifact<'_>,
     progress: bool,
     attempts: usize,
+) -> Result<()> {
+    let mut noop = |_| {};
+    ensure_model_with_progress(path, artifact, progress, attempts, &mut noop)
+}
+
+fn ensure_model_with_progress(
+    path: &Path,
+    artifact: Artifact<'_>,
+    progress: bool,
+    attempts: usize,
+    on_status: &mut dyn FnMut(DownloadStatus),
 ) -> Result<()> {
     if file_has_size(path, artifact.size) {
         return Ok(());
@@ -84,20 +111,23 @@ fn ensure_model(
 
     let mut last_error = None;
     for attempt in 1..=attempts.max(1) {
-        match download_once(&agent, &part_path, artifact, progress) {
-            Ok(()) => match verify_partial(&part_path, artifact) {
-                Ok(()) => {
-                    publish(&part_path, path)?;
-                    if progress {
-                        eprintln!("keyb: model ready at {}", path.display());
+        match download_once(&agent, &part_path, artifact, progress, on_status) {
+            Ok(()) => {
+                on_status(DownloadStatus::Verifying);
+                match verify_partial(&part_path, artifact) {
+                    Ok(()) => {
+                        publish(&part_path, path)?;
+                        if progress {
+                            eprintln!("keyb: model ready at {}", path.display());
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    Err(error) => {
+                        let _ = fs::remove_file(&part_path);
+                        last_error = Some(error);
+                    }
                 }
-                Err(error) => {
-                    let _ = fs::remove_file(&part_path);
-                    last_error = Some(error);
-                }
-            },
+            }
             Err(error) => last_error = Some(error),
         }
         if attempt < attempts {
@@ -119,6 +149,7 @@ fn download_once(
     part_path: &Path,
     artifact: Artifact<'_>,
     progress: bool,
+    on_status: &mut dyn FnMut(DownloadStatus),
 ) -> Result<()> {
     let mut offset = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
     if offset == artifact.size {
@@ -156,6 +187,12 @@ fn download_once(
     let mut downloaded = offset;
     let mut buffer = [0_u8; 64 * 1024];
     let mut last_report: Option<Instant> = None;
+    let mut last_ui_report: Option<Instant> = None;
+
+    on_status(DownloadStatus::Downloading {
+        downloaded,
+        total: artifact.size,
+    });
 
     loop {
         let read = input.read(&mut buffer).context("read model response")?;
@@ -169,6 +206,13 @@ fn download_once(
         output
             .write_all(&buffer[..read])
             .context("write partial model")?;
+        if last_ui_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            on_status(DownloadStatus::Downloading {
+                downloaded,
+                total: artifact.size,
+            });
+            last_ui_report = Some(Instant::now());
+        }
         if progress && last_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             report_progress(downloaded, artifact.size);
             last_report = Some(Instant::now());
@@ -182,6 +226,10 @@ fn download_once(
             artifact.size
         );
     }
+    on_status(DownloadStatus::Downloading {
+        downloaded,
+        total: artifact.size,
+    });
     if progress {
         report_progress(downloaded, artifact.size);
     }
