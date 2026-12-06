@@ -18,11 +18,7 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-// `token_to_bytes` is deprecated in favor of raw `token_to_piece_bytes`, but
-// it is exactly the buffer-retrying wrapper we want for vocab preprocessing.
-#[allow(deprecated)]
-use llama_cpp_2::model::Special;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::token::LlamaToken;
 
 use crate::marginal::VocabIndex;
@@ -254,11 +250,7 @@ impl<'m> Worker<'m> {
         assemble_prefix(
             &self.system_prompt_tokens,
             self.context_text.as_deref(),
-            |text| {
-                self.model
-                    .str_to_token(text, AddBos::Never)
-                    .map_err(|e| format!("prefix tokenize: {e}"))
-            },
+            |text| tokenize(self.model, text).map_err(|e| format!("prefix tokenize: {e}")),
         )
     }
 
@@ -268,9 +260,8 @@ impl<'m> Worker<'m> {
     /// immediately afterwards, before servicing any new prediction.
     fn rebuild_prefix(&mut self) -> Result<(), String> {
         let toks = self.prefix_tokens()?;
-        self.ctx
-            .clear_kv_cache_seq(None, None, None)
-            .map_err(|e| format!("kv clear: {e}"))?;
+        // A full prefix rebuild also needs to drop recurrent sequence tails.
+        self.ctx.clear_kv_cache();
         let probs = decode_tokens(&mut self.ctx, &toks, 0, 0)?;
         self.n_preamble = toks.len() as i32;
         self.tick += 1;
@@ -383,9 +374,7 @@ impl<'m> Worker<'m> {
         let tokens = if text.is_empty() {
             Vec::new()
         } else {
-            self.model
-                .str_to_token(&text, AddBos::Never)
-                .map_err(|e| format!("tokenize: {e}"))?
+            tokenize(self.model, &text).map_err(|e| format!("tokenize: {e}"))?
         };
         let token_ids: Vec<u32> = tokens.iter().map(|t| t.0 as u32).collect();
         let (split, s) = self.vocab.healing_suffix(&token_ids);
@@ -438,6 +427,11 @@ impl<'m> Worker<'m> {
         }
         self.ensure_branch(tokens)
     }
+}
+
+fn tokenize(model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>, std::ffi::NulError> {
+    let c = std::ffi::CString::new(text)?;
+    Ok(model.vocab().tokenize(c.as_bytes(), false, true))
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -503,12 +497,11 @@ pub fn run(
     };
 
     let n_vocab = model.n_vocab() as u32;
-    #[allow(deprecated)]
     let vocab = VocabIndex::new(
         (0..n_vocab).map(|t| {
             model
-                .token_to_bytes(LlamaToken(t as i32), Special::Plaintext)
-                .unwrap_or_default()
+                .vocab()
+                .token_to_piece(LlamaToken(t as i32), false, None)
         }),
         &alphabet,
     );
@@ -518,11 +511,7 @@ pub fn run(
         .max()
         .unwrap_or(1);
     let budget = prompt_token_budget(ctx.n_ctx(), max_symbol_bytes);
-    let tokenize = |text: &str| {
-        model
-            .str_to_token(text, AddBos::Never)
-            .map_err(|e| format!("prompt tokenize: {e}"))
-    };
+    let tokenize = |text: &str| tokenize(&model, text).map_err(|e| format!("prompt tokenize: {e}"));
     let system_prompt_tokens = match validated_prompt_tokens(&cfg.system_prompt, budget, tokenize) {
         Ok(tokens) => tokens,
         Err(error) => {
@@ -830,12 +819,11 @@ mod tests {
             .with_n_threads(2)
             .with_n_threads_batch(2);
         let mut ctx = model.new_context(backend, params).unwrap();
-        let tokens = model
-            .str_to_token(
-                &"ordinary English text with punctuation. ".repeat(20),
-                AddBos::Never,
-            )
-            .unwrap();
+        let tokens = tokenize(
+            &model,
+            &"ordinary English text with punctuation. ".repeat(20),
+        )
+        .unwrap();
         assert!(tokens.len() > ctx.n_batch() as usize);
         let chunked = decode_tokens(&mut ctx, &tokens, 0, 0).unwrap();
         let reference_params = LlamaContextParams::default()

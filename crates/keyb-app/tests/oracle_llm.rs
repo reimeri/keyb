@@ -57,7 +57,7 @@ fn wait_for_upgrade(lm: &mut LlamaLm, ctx: &[u8]) -> Vec<f64> {
 
 /// SPEC §6.8: a captured context block must actually reach the model.
 /// That context *helps* typing speed is measured manually with bench_oracle,
-/// not asserted on a 0.5B model — this asserts the plumbing.
+/// not asserted by this test — this asserts the plumbing.
 #[test]
 fn context_block_reaches_the_model() {
     let cfg = LlamaConfig::default();

@@ -67,7 +67,7 @@ pub fn default_model_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_default();
-    data.join("keyb/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+    data.join("keyb/models/LFM3-1.7B-Base.Q4_K_M.gguf")
 }
 
 pub struct LlamaLm {

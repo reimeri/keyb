@@ -43,7 +43,11 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  cargoLock.lockFile = ../Cargo.lock;
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    # Both Rust crates are from the same Git tree, including its llama.cpp submodule.
+    outputHashes."llama-cpp-2-0.1.162" = "sha256-jWkSRHcH7Yc21bYKrfh11N8IMtFDZ5P8xi0riujmXLc=";
+  };
 
   nativeBuildInputs = [
     pkg-config

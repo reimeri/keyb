@@ -1,0 +1,106 @@
+--- a/crates/keyb-lm-llama/Cargo.toml
++++ b/crates/keyb-lm-llama/Cargo.toml
+@@ -7,5 +7,5 @@
+ [dependencies]
+ keyb-core = { path = "../keyb-core" }
+ keyb-lm-ppm = { path = "../keyb-lm-ppm" }
+-llama-cpp-2 = "0.1"
++llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "feebf11b8f06f7bdac44a101bc226cb785920b66" }
+ crossbeam-channel = "0.5"
+--- a/crates/keyb-lm-llama/src/worker.rs
++++ b/crates/keyb-lm-llama/src/worker.rs
+@@ -18,11 +18,7 @@
+ use llama_cpp_2::llama_backend::LlamaBackend;
+ use llama_cpp_2::llama_batch::LlamaBatch;
+ use llama_cpp_2::model::params::LlamaModelParams;
+-// `token_to_bytes` is deprecated in favor of raw `token_to_piece_bytes`, but
+-// it is exactly the buffer-retrying wrapper we want for vocab preprocessing.
+-#[allow(deprecated)]
+-use llama_cpp_2::model::Special;
+-use llama_cpp_2::model::{AddBos, LlamaModel};
++use llama_cpp_2::model::LlamaModel;
+ use llama_cpp_2::token::LlamaToken;
+ 
+ use crate::marginal::VocabIndex;
+@@ -254,11 +250,7 @@
+         assemble_prefix(
+             &self.system_prompt_tokens,
+             self.context_text.as_deref(),
+-            |text| {
+-                self.model
+-                    .str_to_token(text, AddBos::Never)
+-                    .map_err(|e| format!("prefix tokenize: {e}"))
+-            },
++            |text| tokenize(self.model, text).map_err(|e| format!("prefix tokenize: {e}")),
+         )
+     }
+ 
+@@ -383,9 +375,7 @@
+         let tokens = if text.is_empty() {
+             Vec::new()
+         } else {
+-            self.model
+-                .str_to_token(&text, AddBos::Never)
+-                .map_err(|e| format!("tokenize: {e}"))?
++            tokenize(self.model, &text).map_err(|e| format!("tokenize: {e}"))?
+         };
+         let token_ids: Vec<u32> = tokens.iter().map(|t| t.0 as u32).collect();
+         let (split, s) = self.vocab.healing_suffix(&token_ids);
+@@ -440,6 +430,11 @@
+     }
+ }
+ 
++fn tokenize(model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>, std::ffi::NulError> {
++    let c = std::ffi::CString::new(text)?;
++    Ok(model.vocab().tokenize(c.as_bytes(), false, true))
++}
++
+ fn softmax(logits: &[f32]) -> Vec<f32> {
+     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+     let mut out: Vec<f32> = logits.iter().map(|&l| (l - max).exp()).collect();
+@@ -503,12 +498,11 @@
+     };
+ 
+     let n_vocab = model.n_vocab() as u32;
+-    #[allow(deprecated)]
+     let vocab = VocabIndex::new(
+         (0..n_vocab).map(|t| {
+             model
+-                .token_to_bytes(LlamaToken(t as i32), Special::Plaintext)
+-                .unwrap_or_default()
++                .vocab()
++                .token_to_piece(LlamaToken(t as i32), false, None)
+         }),
+         &alphabet,
+     );
+@@ -518,11 +512,7 @@
+         .max()
+         .unwrap_or(1);
+     let budget = prompt_token_budget(ctx.n_ctx(), max_symbol_bytes);
+-    let tokenize = |text: &str| {
+-        model
+-            .str_to_token(text, AddBos::Never)
+-            .map_err(|e| format!("prompt tokenize: {e}"))
+-    };
++    let tokenize = |text: &str| tokenize(&model, text).map_err(|e| format!("prompt tokenize: {e}"));
+     let system_prompt_tokens = match validated_prompt_tokens(&cfg.system_prompt, budget, tokenize) {
+         Ok(tokens) => tokens,
+         Err(error) => {
+@@ -830,12 +820,11 @@
+             .with_n_threads(2)
+             .with_n_threads_batch(2);
+         let mut ctx = model.new_context(backend, params).unwrap();
+-        let tokens = model
+-            .str_to_token(
+-                &"ordinary English text with punctuation. ".repeat(20),
+-                AddBos::Never,
+-            )
+-            .unwrap();
++        let tokens = tokenize(
++            &model,
++            &"ordinary English text with punctuation. ".repeat(20),
++        )
++        .unwrap();
+         assert!(tokens.len() > ctx.n_batch() as usize);
+         let chunked = decode_tokens(&mut ctx, &tokens, 0, 0).unwrap();
+         let reference_params = LlamaContextParams::default()

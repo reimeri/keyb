@@ -11,11 +11,11 @@ injected into whatever application has focus (Wayland or X11).
 ## Requirements
 
 - Linux with a graphical Wayland or X11 session; headless use is not supported.
-- Stable Rust, a C/C++ toolchain, CMake, and libclang. `llama-cpp-2` builds
-  llama.cpp and generates bindings locally.
+- Stable Rust, a C/C++ toolchain, and CMake. The pinned Rust bindings build
+  their bundled llama.cpp revision (`cd959bae`) locally.
 - A working wgpu-compatible GPU/driver and a sans-serif system font. Fontconfig's
   `fc-match` is preferred; common DejaVu and Liberation Sans paths are fallbacks.
-- For the default LLM, an internet connection and about 491 MB of disk space on
+- For the default LLM, an internet connection and about 1.1 GB of disk space on
   first run. The app remains usable with its built-in PPM model without either.
 
 Environment-specific support:
@@ -79,8 +79,13 @@ On first run the default GGUF is still downloaded to `$XDG_DATA_HOME/keyb/models
 ```
 
 That is `cargo run -p keyb-app --bin keyb`. On first run it downloads the default
-model (Qwen2.5-0.5B-Instruct Q4_K_M, ~491 MB) to
+model ([LFM3-1.7B-Base Q4_K_M](https://huggingface.co/mradermacher/LFM3-1.7B-Base-GGUF/tree/d38a4ad4d8c96fe96100848c5bc0cc058c4f298b), ~1.1 GB) to
 `$XDG_DATA_HOME/keyb/models/` (or `$HOME/.local/share/keyb/models/` when unset).
+The [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/LICENSE)
+has a $10M annual-revenue threshold for commercial use. To keep using the
+previous Apache-licensed Qwen weights, including offline, set `KEYB_MODEL` to
+the cached Qwen GGUF **before launching**. Otherwise the next launch downloads
+LFM3 before opening the keyboard; it does not overwrite or delete Qwen.
 If the download or load fails, keyb falls back to the built-in PPM character
 model and still works.
 
@@ -180,6 +185,9 @@ only through channels owned by `keyb-app`.
 ```bash
 cargo test --workspace
 ```
+
+For candidate GGUFs and how to compare typing speed against the default, see the
+[prediction model shortlist](docs/prediction-model-shortlist.md).
 
 Notable tests: `keyb-app/tests/oracle.rs` drives a simulated steerer with motor
 noise against a WPM floor — that is the regression guard for dynamics changes;

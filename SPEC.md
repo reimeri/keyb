@@ -55,7 +55,7 @@ model (§6.7). It is per-user statistics, not weight updates.
 | 2D rendering | **vello** (wgpu-based compute rasterizer) | The UI is thousands of nested rectangles and text glyphs under continuous zoom; vello renders resolution-independent vector scenes on the GPU with crisp text at any scale. |
 | Text layout | **skrifa** (charmap + advances), system font via `fc-match` with hardcoded fallback paths | Labels are single characters and short ribbon strings — left-to-right, no shaping needed. Full shaping (**parley + swash**) is deferred until richer text exists on screen. |
 | LLM inference | **llama.cpp** via the `llama-cpp-2` crate | GGUF models, CPU-first with optional Vulkan/CUDA offload, mature KV-cache API with **sequence branching** (needed for tree caches, §6.5). |
-| Default model | **Qwen2.5-0.5B-Instruct, Q4_K_M GGUF** (~491 MB) | Sub-50 ms per forward pass on a mid-range CPU; far below chat quality bar but far above the entropy bar needed for box sizing. Swappable via `KEYB_MODEL`; any GGUF works. |
+| Default model | **LFM3-1.7B-Base, Q4_K_M GGUF** (~1.1 GB) | Selected for plain-text next-character prediction. Swappable via `KEYB_MODEL` with a GGUF supported by the pinned backend. |
 | Fallback char model | Order-4 **PPM** trained on an embedded seed corpus + online commits, in-crate | Smoothing floor and offline/degraded mode; tiny and instant. Also the sole model when no GGUF is available. |
 | Text injection | Wayland `zwp_virtual_keyboard_v1` + `zwp_input_method_v2` (one hybrid backend); X11 XTEST (via `x11rb`); in-process buffer as last resort | See §8. |
 | Config/persistence | Environment variables + an editable UTF-8 system prompt under `$XDG_CONFIG_HOME/keyb/` (§9), and a binary user-vocabulary file under `$XDG_DATA_HOME/keyb/`. General-purpose TOML via `serde` is planned (M4). | |
@@ -761,13 +761,13 @@ defaults.
 | `KEYB_INJECT` | `wayland` \| `wayland-vk` \| `x11` \| `buffer` — output backend (§8). |
 | `KEYB_WIDTH` | OSK column width in logical px. |
 
-- On first launch, the app downloads the default Qwen2.5-0.5B-Instruct
-  Q4_K_M GGUF from the official Apache-2.0-licensed
-  `Qwen/Qwen2.5-0.5B-Instruct-GGUF` repository. The revision, expected size,
+- On first launch, the app downloads the default LFM3-1.7B-Base
+  Q4_K_M GGUF from the `mradermacher/LFM3-1.7B-Base-GGUF` repository
+  (LFM Open License v1.0). The revision, expected size,
   and SHA-256 are pinned in `keyb-app`; downloads are resumable (HTTP `Range`,
   with a safe restart when a server ignores it) and are only published to the
-  final path after verification. The current artifact is 491,400,032 bytes with
-  SHA-256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`.
+  final path after verification. The current artifact is 1,099,627,936 bytes with
+  SHA-256 `516b249424778cf3ab61dca89fd12a8da7cea6ba5fa863c6b07a7be68a2d6884`.
   Download or load failure is never fatal: keyb falls back to PPM and still works.
 - `$XDG_DATA_HOME/keyb/` — `models/` for the managed GGUF, and
   `user_model.v1.bin` for the user vocabulary (§6.7).
@@ -794,9 +794,9 @@ defaults.
 | Frame time (steady steering) | ≤ 8 ms p95 | No automated check |
 | Pointer-to-photon latency | ≤ 2 frames | No automated check |
 | LM forward pass | ≤ 50 ms p95 | No automated check |
-| Distribution request → applied | ≤ 80 ms p95 | Yes — `real_model.rs` (skipped without a model) |
+| Distribution request → applied | ≤ 80 ms p95 | `real_model.rs` checks request → upgrade with 2× slack; LFM3 measured ~130 ms on the benchmark desktop |
 | Frames rendered with PPM-only sizing | < 5 % during steady steering | No automated check |
-| RSS incl. model | ≤ 1.2 GB (Q4 0.5B) | No automated check |
+| RSS incl. model | ≤ 1.2 GB | Original 0.5B-model target; not verified for LFM3 |
 | Cold start to steerable | ≤ 3 s (model mmap'd, preamble warmed at startup) | No automated check |
 
 The oracle harness (§11) is the one budget that *is* continuously enforced, and
@@ -871,7 +871,7 @@ Known gaps:
 | Risk | Mitigation |
 |---|---|
 | Wayland compositors gate `input-method-v2`/`virtual-keyboard-v1` | Tiered backend fallback (§8), chosen per operation rather than at startup; document per-compositor support; Flatpak portal story tracked separately. |
-| 0.5B model too weak → flat distributions → slow writing | Model is a `KEYB_MODEL` swap (1B–3B GGUF); oracle harness quantifies WPM-per-model so the trade is measured, not guessed. |
+| Default model too weak → flat distributions → slow writing | Model is a `KEYB_MODEL` swap (1B–3B GGUF); oracle harness quantifies WPM-per-model so the trade is measured, not guessed. |
 | Token-healing corner cases corrupt the marginalization | Marginalization is pure and tested against brute-force sums plus real-tokenizer edge cases (§11). |
 | Retraction into arbitrary apps is inherently lossy | Capability-aware hysteresis and a bounded ledger that refuses what it can't verify (§8.3). The stronger mitigation once considered — confirm-before-retract outside the input-method backend — is **not implemented**. |
 | f64 precision at deep zoom | Commit-independent frame advance/climb-out (§5.3) with exact-roundtrip tests. |

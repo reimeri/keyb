@@ -7,9 +7,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 
-const MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true";
-const MODEL_SIZE: u64 = 491_400_032;
-const MODEL_SHA256: &str = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
+const MODEL_URL: &str = "https://huggingface.co/mradermacher/LFM3-1.7B-Base-GGUF/resolve/d38a4ad4d8c96fe96100848c5bc0cc058c4f298b/LFM3-1.7B-Base.Q4_K_M.gguf?download=true";
+const MODEL_SIZE: u64 = 1_099_627_936;
+const MODEL_SHA256: &str = "516b249424778cf3ab61dca89fd12a8da7cea6ba5fa863c6b07a7be68a2d6884";
 const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy)]
@@ -67,9 +67,10 @@ fn ensure_model(
 
     if progress {
         eprintln!(
-            "keyb: downloading Qwen2.5-0.5B-Instruct Q4_K_M ({:.1} MiB, Apache-2.0)",
+            "keyb: downloading LFM3-1.7B-Base Q4_K_M ({:.1} MiB, LFM Open License v1.0)",
             artifact.size as f64 / 1_048_576.0
         );
+        eprintln!("keyb: model license (commercial revenue threshold applies): https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/LICENSE");
         eprintln!("keyb: source: {}", artifact.url);
     }
 
@@ -275,6 +276,14 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn managed_filename_matches_pinned_download() {
+        let path = keyb_lm_llama::default_model_path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let url_path = MODEL_URL.split('?').next().unwrap();
+        assert_eq!(url_path.rsplit('/').next(), Some(name));
+    }
 
     struct TestServer {
         url: String,

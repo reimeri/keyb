@@ -1,0 +1,14 @@
+--- a/crates/keyb-lm-llama/src/worker.rs
++++ b/crates/keyb-lm-llama/src/worker.rs
+@@ -260,9 +260,8 @@
+     /// immediately afterwards, before servicing any new prediction.
+     fn rebuild_prefix(&mut self) -> Result<(), String> {
+         let toks = self.prefix_tokens()?;
+-        self.ctx
+-            .clear_kv_cache_seq(None, None, None)
+-            .map_err(|e| format!("kv clear: {e}"))?;
++        // A full prefix rebuild also needs to drop recurrent sequence tails.
++        self.ctx.clear_kv_cache();
+         let probs = decode_tokens(&mut self.ctx, &toks, 0, 0)?;
+         self.n_preamble = toks.len() as i32;
+         self.tick += 1;

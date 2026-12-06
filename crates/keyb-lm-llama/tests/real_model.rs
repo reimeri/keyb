@@ -1,6 +1,6 @@
 //! Integration tests against the real GGUF model + tokenizer (SPEC §11).
 //! Skipped (pass trivially) when the default model file is absent, so CI
-//! without the ~500 MB download still runs the pure tests.
+//! without the ~1.1 GB download still runs the pure tests.
 
 use std::time::{Duration, Instant};
 
@@ -12,11 +12,14 @@ fn lm_or_skip() -> Option<(LlamaLm, Alphabet)> {
 }
 
 fn lm_with_config_or_skip(cfg: LlamaConfig) -> Option<(LlamaLm, Alphabet)> {
+    lm_for_alphabet_or_skip(cfg, Alphabet::english_v1())
+}
+
+fn lm_for_alphabet_or_skip(cfg: LlamaConfig, alphabet: Alphabet) -> Option<(LlamaLm, Alphabet)> {
     if !cfg.model_path.exists() {
         eprintln!("skipping: no model at {}", cfg.model_path.display());
         return None;
     }
-    let alphabet = Alphabet::english_v1();
     let lm = LlamaLm::new(&alphabet, cfg).expect("model must load");
     Some((lm, alphabet))
 }
@@ -38,11 +41,13 @@ fn upgraded(lm: &mut LlamaLm, ctx: &[u8], deadline: Duration) -> Vec<f64> {
 }
 
 #[test]
-fn upgrades_arrive_and_are_valid_distributions() {
-    let Some((mut lm, alphabet)) = lm_or_skip() else {
+fn upgrades_arrive_and_are_valid_on_the_production_alphabet() {
+    let Some((mut lm, alphabet)) =
+        lm_for_alphabet_or_skip(LlamaConfig::default(), Alphabet::english_full())
+    else {
         return;
     };
-    for text in ["", "the weather is ", "hello wor"] {
+    for text in ["", "Meet at 5:30, ", "hello wor"] {
         let ctx = alphabet.encode(text);
         let dist = upgraded(&mut lm, &ctx, Duration::from_secs(10));
         assert_eq!(dist.len(), alphabet.len());
