@@ -10,7 +10,7 @@ use vello::peniko::{Color, Fill, Mix};
 use vello::{Glyph, Scene};
 
 use crate::font::FontAssets;
-use crate::{ORIGIN_X_FRAC, RIBBON_H};
+use crate::{ORIGIN_X_FRAC, RIBBON_H, TOOLBAR_H};
 
 /// Labels start fading in above this box height (px) and reach full opacity
 /// at `LABEL_FULL_PX`, avoiding abrupt label popping under continuous zoom.
@@ -19,37 +19,36 @@ const LABEL_FULL_PX: f64 = 23.0;
 /// Small horizontal deadband before highlighting backward (undo) steering so
 /// pointer jitter right on the origin line doesn't flicker the undo cue.
 const UNDO_VISUAL_DX: f64 = -0.02;
-/// Left edge of ribbon text, after the reset, collapse, copy, and
-/// context-capture controls.
-const RIBBON_TEXT_X: f64 = 160.0;
-/// Smallest canvas width at which the five ribbon controls remain separate.
+/// Left edge of ribbon text on the dedicated full-width text row.
+const RIBBON_TEXT_X: f64 = 12.0;
+/// Smallest canvas width at which the five toolbar controls remain separate.
 pub(crate) const MIN_CANVAS_W: f64 = 188.0;
 
-/// Hit-testable rectangle (logical px) of the reset button at the ribbon's
+/// Hit-testable rectangle (logical px) of the reset button at the toolbar's
 /// top-left. Tapping it returns the engine to its start state (SPEC §7).
 pub fn reset_button_rect() -> Rect {
-    Rect::new(14.0, 12.0, 42.0, 40.0)
+    Rect::new(10.0, 6.0, 38.0, 32.0)
 }
 /// Hit-testable rectangle of the collapse button beside reset. Tapping it
 /// shrinks the keyboard to its edge handle.
 pub fn collapse_button_rect() -> Rect {
-    Rect::new(48.0, 12.0, 76.0, 40.0)
+    Rect::new(44.0, 6.0, 72.0, 32.0)
 }
 /// Hit-testable rectangle of the copy button beside collapse. Tapping it puts
 /// all finalized text on the system clipboard.
 pub fn copy_button_rect() -> Rect {
-    Rect::new(82.0, 12.0, 110.0, 40.0)
+    Rect::new(78.0, 6.0, 106.0, 32.0)
 }
 /// Hit-testable rectangle of the context-capture button beside copy. Tapping
 /// it takes the primary selection (clipboard as fallback) as the LLM's
 /// auxiliary context block and shows a preview for verification (SPEC §6.8).
 pub fn capture_button_rect() -> Rect {
-    Rect::new(116.0, 12.0, 144.0, 40.0)
+    Rect::new(112.0, 6.0, 140.0, 32.0)
 }
-/// Hit-testable rectangle of the close button at the ribbon's top-right.
+/// Hit-testable rectangle of the close button at the toolbar's top-right.
 /// Tapping it quits keyb completely.
 pub fn close_button_rect(lw: f64) -> Rect {
-    Rect::new(lw - 42.0, 12.0, lw - 14.0, 40.0)
+    Rect::new(lw - 38.0, 6.0, lw - 10.0, 32.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +60,25 @@ pub(crate) enum RibbonControl {
     Close,
 }
 
-/// Resolve a ribbon click once so both window frontends have identical control
+/// Any interactive chrome target that responds to hover and clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitTarget {
+    Ribbon(RibbonControl),
+    ContextChip,
+    SpeedDown,
+    SpeedUp,
+    Handle,
+}
+
+/// Platform cursor shape for the current pointer location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorRole {
+    Default,
+    Pointer,
+    Crosshair,
+}
+
+/// Resolve a toolbar click once so both window frontends have identical control
 /// routing. The supported canvas width never allows these regions to overlap.
 pub(crate) fn ribbon_control_at(lw: f64, point: Point) -> Option<RibbonControl> {
     if reset_button_rect().contains(point) {
@@ -79,18 +96,97 @@ pub(crate) fn ribbon_control_at(lw: f64, point: Point) -> Option<RibbonControl> 
     }
 }
 
+/// Resolve any interactive UI target (toolbar button, context chip, speed
+/// stepper, or collapsed handle) at `point`.
+pub(crate) fn hit_target_at(
+    visible: bool,
+    lw: f64,
+    ribbon: &RibbonCache,
+    point: Point,
+) -> Option<HitTarget> {
+    if !visible {
+        return Some(HitTarget::Handle);
+    }
+    if context_chip_hit(ribbon, point) {
+        Some(HitTarget::ContextChip)
+    } else if let Some(ctrl) = ribbon_control_at(lw, point) {
+        Some(HitTarget::Ribbon(ctrl))
+    } else if ribbon.speed_down_rect.is_some_and(|r| r.contains(point)) {
+        Some(HitTarget::SpeedDown)
+    } else if ribbon.speed_up_rect.is_some_and(|r| r.contains(point)) {
+        Some(HitTarget::SpeedUp)
+    } else {
+        None
+    }
+}
+
+/// Whether pressing the primary mouse button at `point` (when no control was
+/// hit) should engage steering. Clicking dead space in the ribbon header or
+/// inside the bottom-left status pill must never trigger stray zooming.
+pub(crate) fn is_steering_point(ribbon: &RibbonCache, point: Point) -> bool {
+    point.y >= RIBBON_H && !ribbon.pill_rect.is_some_and(|r| r.contains(point))
+}
+
+/// Cursor icon appropriate for `point` when steering is disengaged.
+pub(crate) fn cursor_role_at(
+    visible: bool,
+    lw: f64,
+    ribbon: &RibbonCache,
+    point: Point,
+) -> CursorRole {
+    if hit_target_at(visible, lw, ribbon, point).is_some() {
+        CursorRole::Pointer
+    } else if visible && is_steering_point(ribbon, point) {
+        CursorRole::Crosshair
+    } else {
+        CursorRole::Default
+    }
+}
+
 fn context_chip_rect(lw: f64, width: f64) -> Option<Rect> {
     let x1 = close_button_rect(lw).x0 - 8.0;
     let x0 = x1 - width;
     // Never overlap the left-side toolbar controls on narrow columns.
-    (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 12.0, x1, 40.0))
+    (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 6.0, x1, 32.0))
 }
 
-fn ribbon_text_rect(lw: f64, chip_x0: Option<f64>) -> Rect {
-    let right = chip_x0
-        .map_or(close_button_rect(lw).x0 - 2.0, |x0| x0 - 6.0)
-        .max(RIBBON_TEXT_X);
-    Rect::new(RIBBON_TEXT_X, 0.0, right, RIBBON_H)
+fn toolbar_notice_rect(lw: f64, chip_x0: Option<f64>, width: f64) -> Option<Rect> {
+    let x1 = chip_x0.unwrap_or(close_button_rect(lw).x0) - 8.0;
+    let x0 = x1 - width;
+    (x0 >= capture_button_rect().x1 + 6.0).then_some(Rect::new(x0, 7.0, x1, 31.0))
+}
+
+fn ribbon_text_rect(lw: f64) -> Rect {
+    let right = (lw - RIBBON_TEXT_X).max(RIBBON_TEXT_X);
+    Rect::new(RIBBON_TEXT_X, TOOLBAR_H, right, RIBBON_H)
+}
+
+fn target_tooltip(target: HitTarget) -> Option<&'static str> {
+    match target {
+        HitTarget::Ribbon(RibbonControl::Reset) => Some("Reset typing context"),
+        HitTarget::Ribbon(RibbonControl::Collapse) => Some("Collapse to edge"),
+        HitTarget::Ribbon(RibbonControl::Copy) => Some("Copy typed text"),
+        HitTarget::Ribbon(RibbonControl::CaptureContext) => Some("Capture selection as context"),
+        HitTarget::Ribbon(RibbonControl::Close) => Some("Quit keyb"),
+        HitTarget::ContextChip => Some("Click: preview \u{00B7} Right-click: clear"),
+        HitTarget::SpeedDown => Some("Slower (\u{2212}0.5 b/s \u{00B7} scroll)"),
+        HitTarget::SpeedUp => Some("Faster (+0.5 b/s \u{00B7} scroll)"),
+        HitTarget::Handle => None,
+    }
+}
+
+fn target_rect(target: HitTarget, lw: f64, ribbon: &RibbonCache) -> Option<Rect> {
+    match target {
+        HitTarget::Ribbon(RibbonControl::Reset) => Some(reset_button_rect()),
+        HitTarget::Ribbon(RibbonControl::Collapse) => Some(collapse_button_rect()),
+        HitTarget::Ribbon(RibbonControl::Copy) => Some(copy_button_rect()),
+        HitTarget::Ribbon(RibbonControl::CaptureContext) => Some(capture_button_rect()),
+        HitTarget::Ribbon(RibbonControl::Close) => Some(close_button_rect(lw)),
+        HitTarget::ContextChip => ribbon.chip_rect,
+        HitTarget::SpeedDown => ribbon.speed_down_rect,
+        HitTarget::SpeedUp => ribbon.speed_up_rect,
+        HitTarget::Handle => None,
+    }
 }
 
 /// Extra gap (px) reserved between a box's label glyph and its nearest child's
@@ -144,6 +240,20 @@ pub(crate) struct CtxView<'a> {
     pub panel: Option<PanelView<'a>>,
 }
 
+/// Transient toolbar confirmation badge (e.g. copy count or reset).
+pub(crate) struct NoticeView<'a> {
+    pub text: &'a str,
+    pub success: bool,
+    pub highlight_copy: bool,
+}
+
+/// Chrome state handed to `build` each frame alongside the engine.
+pub(crate) struct ChromeView<'a> {
+    pub ctx: CtxView<'a>,
+    pub notice: Option<NoticeView<'a>>,
+    pub hover: Option<HitTarget>,
+}
+
 pub(crate) struct PanelView<'a> {
     /// Header line, e.g. "context — 742 chars".
     pub title: String,
@@ -168,6 +278,10 @@ pub(crate) struct RibbonCache {
     pending_glyphs: Vec<Glyph>,
     /// Hit rect of the ctx chip, refreshed every frame (`None` = no chip).
     chip_rect: Option<Rect>,
+    /// Hit rects for the bottom-left status pill and its `−`/`+` speed buttons.
+    pill_rect: Option<Rect>,
+    speed_down_rect: Option<Rect>,
+    speed_up_rect: Option<Rect>,
     /// Sanitized, wrapped, and laid-out panel lines, keyed by inputs so an
     /// open panel does no string cloning or glyph shaping per frame.
     panel_body: String,
@@ -180,8 +294,11 @@ pub(crate) struct RibbonCache {
 }
 
 impl RibbonCache {
-    pub(crate) fn clear_chip(&mut self) {
+    pub(crate) fn clear_interactive(&mut self) {
         self.chip_rect = None;
+        self.pill_rect = None;
+        self.speed_down_rect = None;
+        self.speed_up_rect = None;
     }
 }
 
@@ -299,7 +416,7 @@ pub fn build(
     viewport: (f64, f64, f64),
     input: PointerInput,
     cursor: (f64, f64),
-    ctx_view: CtxView<'_>,
+    chrome: ChromeView<'_>,
 ) {
     let (lw, lh, scale) = viewport;
     // Everything is laid out in logical px, then scaled once to physical.
@@ -522,39 +639,55 @@ pub fn build(
             .draw(Fill::NonZero, glyphs.into_iter());
     }
 
-    // Ribbon: committed text tail + caret.
+    let ctx_view = chrome.ctx;
+    let hover = if input.engaged { None } else { chrome.hover };
+
+    // Two-row ribbon header: compact top toolbar (controls, status notice, ctx
+    // chip) above a dedicated full-width committed + pending text strip.
     scene.fill(
         Fill::NonZero,
         t,
         Color::from_rgb8(0x0B, 0x0D, 0x14),
         None,
-        &Rect::new(0.0, 0.0, lw, RIBBON_H),
+        &Rect::new(0.0, 0.0, lw, TOOLBAR_H),
+    );
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgb8(0x0F, 0x12, 0x1C),
+        None,
+        &Rect::new(0.0, TOOLBAR_H, lw, RIBBON_H),
     );
     scene.stroke(
         &Stroke::new(1.0),
         t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 20),
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 14),
+        None,
+        &Line::new((0.0, TOOLBAR_H), (lw, TOOLBAR_H)),
+    );
+    scene.stroke(
+        &Stroke::new(1.0),
+        t,
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 26),
         None,
         &Line::new((0.0, RIBBON_H), (lw, RIBBON_H)),
     );
-    // Compute the context chip rect first so ribbon text clips cleanly before
-    // it and never paints behind it.
-    let chip_px = 15.0f32;
+
+    // Context chip (top-right, left of Close) on the toolbar row.
+    let chip_px = 13.5f32;
     let chip_draw = ctx_view.chip.and_then(|chars| {
         let label = format!("ctx {chars}");
         let (glyphs, adv) = fonts.layout(&label, chip_px);
-        let rect = context_chip_rect(lw, adv as f64 + 16.0)?;
+        let rect = context_chip_rect(lw, adv as f64 + 14.0)?;
         Some((rect, glyphs))
     });
     ribbon.chip_rect = chip_draw.as_ref().map(|(rect, _)| *rect);
 
-    let font_px = 26.0f32;
-    // Pending preview: text under the crosshair that will commit if the user
-    // keeps steering here — shown dim past the caret so letters appear the
-    // instant they are steered over, not only after the commit debounce.
+    // Row 2: full-width committed text + caret + pending preview.
+    let font_px = 24.0f32;
     let pending: String = engine.pending_text().chars().take(24).collect();
-    let text_clip = ribbon_text_rect(lw, ribbon.chip_rect.map(|r| r.x0));
-    let max_chars = (text_clip.width() / (font_px as f64 * 0.6)).max(4.0) as usize;
+    let text_clip = ribbon_text_rect(lw);
+    let max_chars = (text_clip.width() / (font_px as f64 * 0.58)).max(4.0) as usize;
     let budget = max_chars.saturating_sub(pending.chars().count()).max(4);
     let shown = engine.committed_tail_text(budget).replace(' ', "\u{2423}");
     if ribbon.committed != shown {
@@ -568,15 +701,14 @@ pub fn build(
         (ribbon.pending_glyphs, _) = fonts.layout(&ribbon.pending, font_px);
     }
     let adv = ribbon.committed_advance;
-    let baseline = RIBBON_H * 0.68;
-    // Character-count budgeting is intentionally approximate, so clip shaped
-    // text and its caret to guarantee they never paint under Close.
+    let text_row_h = RIBBON_H - TOOLBAR_H;
+    let baseline = TOOLBAR_H + text_row_h * 0.69;
     scene.push_layer(Mix::Clip, 1.0, t, &text_clip);
     scene
         .draw_glyphs(&fonts.font)
         .font_size(font_px)
         .transform(t * Affine::translate((RIBBON_TEXT_X, baseline)))
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(Color::from_rgb8(0xE0, 0xE5, 0xF2))
         .draw(Fill::NonZero, ribbon.committed_glyphs.iter().copied());
     let caret_color = if undoing {
         Color::from_rgb8(0xFD, 0xBA, 0x74)
@@ -590,33 +722,33 @@ pub fn build(
         None,
         &Rect::new(
             RIBBON_TEXT_X + adv as f64 + 3.0,
-            baseline - font_px as f64 * 0.75,
-            RIBBON_TEXT_X + adv as f64 + 6.0,
-            baseline + font_px as f64 * 0.15,
+            baseline - font_px as f64 * 0.76,
+            RIBBON_TEXT_X + adv as f64 + 5.8,
+            baseline + font_px as f64 * 0.14,
         ),
     );
     if !ribbon.pending.is_empty() {
         scene
             .draw_glyphs(&fonts.font)
             .font_size(font_px)
-            .transform(t * Affine::translate((RIBBON_TEXT_X + adv as f64 + 12.0, baseline)))
-            .brush(Color::from_rgb8(0x6E, 0x76, 0x92))
+            .transform(t * Affine::translate((RIBBON_TEXT_X + adv as f64 + 11.0, baseline)))
+            .brush(Color::from_rgb8(0x74, 0x7E, 0x9C))
             .draw(Fill::NonZero, ribbon.pending_glyphs.iter().copied());
     }
     scene.pop_layer();
+
+    let copy_lit = chrome
+        .notice
+        .as_ref()
+        .is_some_and(|n| n.highlight_copy && n.success);
 
     // Reset button at top-left: return to a fresh tree and empty context
     // without touching text already typed into the target app. Falls back to
     // `R` where the system font lacks the circular-arrow glyph.
     let btn = reset_button_rect();
-    scene.fill(
-        Fill::NonZero,
-        t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 24),
-        None,
-        &RoundedRect::from_rect(btn, 6.0),
-    );
-    let r_px = (btn.height() * 0.72) as f32;
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Reset));
+    draw_toolbar_button_bg(scene, t, btn, hovered, ButtonTone::Neutral);
+    let r_px = (btn.height() * 0.68) as f32;
     let label = if fonts.has_glyph('\u{21BA}') {
         "\u{21BA}"
     } else {
@@ -632,19 +764,18 @@ pub fn build(
                 btn.center().y + r_px as f64 * 0.35,
             )),
         )
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(if hovered {
+            Color::from_rgb8(0xF8, 0xFA, 0xFF)
+        } else {
+            Color::from_rgb8(0xD8, 0xDC, 0xE8)
+        })
         .draw(Fill::NonZero, glyphs.into_iter());
 
     // Collapse button beside reset. Since the keyboard is attached to the
     // right edge, the chevron points toward that edge and the collapsed tab.
     let btn = collapse_button_rect();
-    scene.fill(
-        Fill::NonZero,
-        t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 24),
-        None,
-        &RoundedRect::from_rect(btn, 6.0),
-    );
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Collapse));
+    draw_toolbar_button_bg(scene, t, btn, hovered, ButtonTone::Neutral);
     let collapse_px = (btn.height() * 0.72) as f32;
     let collapse_label = if fonts.has_glyph('\u{203A}') {
         "\u{203A}" // ›
@@ -658,57 +789,65 @@ pub fn build(
         .transform(
             t * Affine::translate((
                 btn.center().x - adv as f64 / 2.0,
-                btn.center().y + collapse_px as f64 * 0.35,
+                btn.center().y + collapse_px as f64 * 0.34,
             )),
         )
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(if hovered {
+            Color::from_rgb8(0xF8, 0xFA, 0xFF)
+        } else {
+            Color::from_rgb8(0xD8, 0xDC, 0xE8)
+        })
         .draw(Fill::NonZero, glyphs.into_iter());
 
     // Copy button beside collapse: two offset page outlines avoid relying on
-    // the system font having a recognizable clipboard glyph.
+    // the system font having a recognizable clipboard glyph. Briefly highlights
+    // green on a successful copy.
     let btn = copy_button_rect();
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Copy));
+    let copy_tone = if copy_lit {
+        ButtonTone::Success
+    } else {
+        ButtonTone::Neutral
+    };
+    draw_toolbar_button_bg(scene, t, btn, hovered, copy_tone);
+    let back_page = RoundedRect::new(btn.x0 + 6.5, btn.y0 + 4.5, btn.x1 - 11.0, btn.y1 - 8.0, 2.0);
+    let front_page = RoundedRect::new(btn.x0 + 11.0, btn.y0 + 8.0, btn.x1 - 6.5, btn.y1 - 4.5, 2.0);
+    let (copy_back_ink, copy_front_ink) = if copy_lit {
+        (
+            Color::from_rgba8(0x86, 0xEF, 0xAC, 175),
+            Color::from_rgb8(0x86, 0xEF, 0xAC),
+        )
+    } else if hovered {
+        (
+            Color::from_rgba8(0xF8, 0xFA, 0xFF, 180),
+            Color::from_rgb8(0xF8, 0xFA, 0xFF),
+        )
+    } else {
+        (
+            Color::from_rgba8(0xD8, 0xDC, 0xE8, 160),
+            Color::from_rgb8(0xD8, 0xDC, 0xE8),
+        )
+    };
+    scene.stroke(&Stroke::new(1.5), t, copy_back_ink, None, &back_page);
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 24),
-        None,
-        &RoundedRect::from_rect(btn, 6.0),
-    );
-    let back_page = RoundedRect::new(btn.x0 + 6.0, btn.y0 + 5.0, btn.x1 - 11.0, btn.y1 - 8.0, 2.0);
-    let front_page = RoundedRect::new(btn.x0 + 11.0, btn.y0 + 9.0, btn.x1 - 6.0, btn.y1 - 4.0, 2.0);
-    scene.stroke(
-        &Stroke::new(1.6),
-        t,
-        Color::from_rgba8(0xD8, 0xDC, 0xE8, 160),
-        None,
-        &back_page,
-    );
-    scene.fill(
-        Fill::NonZero,
-        t,
-        Color::from_rgb8(0x28, 0x2B, 0x39),
+        if copy_lit {
+            Color::from_rgb8(0x16, 0x2A, 0x20)
+        } else {
+            Color::from_rgb8(0x25, 0x29, 0x38)
+        },
         None,
         &front_page,
     );
-    scene.stroke(
-        &Stroke::new(1.8),
-        t,
-        Color::from_rgb8(0xD8, 0xDC, 0xE8),
-        None,
-        &front_page,
-    );
+    scene.stroke(&Stroke::new(1.7), t, copy_front_ink, None, &front_page);
 
     // Context-capture button beside copy: ⧉ ("take the selection as
     // context"), with an ASCII stand-in where the system font lacks it.
     let btn = capture_button_rect();
-    scene.fill(
-        Fill::NonZero,
-        t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 24),
-        None,
-        &RoundedRect::from_rect(btn, 6.0),
-    );
-    let cap_px = (btn.height() * 0.72) as f32;
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::CaptureContext));
+    draw_toolbar_button_bg(scene, t, btn, hovered, ButtonTone::Neutral);
+    let cap_px = (btn.height() * 0.68) as f32;
     let cap_label = if fonts.has_glyph('\u{29C9}') {
         "\u{29C9}"
     } else {
@@ -724,19 +863,18 @@ pub fn build(
                 btn.center().y + cap_px as f64 * 0.35,
             )),
         )
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(if hovered {
+            Color::from_rgb8(0xF8, 0xFA, 0xFF)
+        } else {
+            Color::from_rgb8(0xD8, 0xDC, 0xE8)
+        })
         .draw(Fill::NonZero, glyphs.into_iter());
 
     // Close button at top-right. Unlike collapse, this exits keyb and removes
     // its native surface completely.
     let btn = close_button_rect(lw);
-    scene.fill(
-        Fill::NonZero,
-        t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 24),
-        None,
-        &RoundedRect::from_rect(btn, 6.0),
-    );
+    let hovered = hover == Some(HitTarget::Ribbon(RibbonControl::Close));
+    draw_toolbar_button_bg(scene, t, btn, hovered, ButtonTone::Danger);
     let close_px = (btn.height() * 0.72) as f32;
     let (glyphs, adv) = fonts.layout("\u{00D7}", close_px);
     scene
@@ -748,7 +886,11 @@ pub fn build(
                 btn.center().y + close_px as f64 * 0.35,
             )),
         )
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(if hovered {
+            Color::from_rgb8(0xFE, 0xE2, 0xE2)
+        } else {
+            Color::from_rgb8(0xD8, 0xDC, 0xE8)
+        })
         .draw(Fill::NonZero, glyphs.into_iter());
 
     // Context chip (SPEC §6.8): while a captured block is active and fits
@@ -756,27 +898,80 @@ pub fn build(
     // while the preview panel is up.
     if let Some((rect, glyphs)) = chip_draw {
         let lit = ctx_view.panel.is_some();
+        let chip_hover = hover == Some(HitTarget::ContextChip);
+        let fill_alpha = if lit {
+            115
+        } else if chip_hover {
+            75
+        } else {
+            42
+        };
+        let rr = RoundedRect::from_rect(rect, 6.0);
         scene.fill(
             Fill::NonZero,
             t,
-            Color::from_rgba8(0x7A, 0xA2, 0xF7, if lit { 110 } else { 40 }),
+            Color::from_rgba8(0x7A, 0xA2, 0xF7, fill_alpha),
             None,
-            &RoundedRect::from_rect(rect, 6.0),
+            &rr,
         );
+        if lit || chip_hover {
+            scene.stroke(
+                &Stroke::new(1.0),
+                t,
+                Color::from_rgba8(0x93, 0xC5, 0xFD, if lit { 160 } else { 110 }),
+                None,
+                &rr,
+            );
+        }
         scene
             .draw_glyphs(&fonts.font)
             .font_size(chip_px)
             .transform(
-                t * Affine::translate((rect.x0 + 8.0, rect.center().y + chip_px as f64 * 0.35)),
+                t * Affine::translate((rect.x0 + 7.0, rect.center().y + chip_px as f64 * 0.35)),
             )
-            .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+            .brush(Color::from_rgb8(0xE6, 0xEC, 0xFA))
             .draw(Fill::NonZero, glyphs.into_iter());
     }
 
-    // Context preview panel (SPEC §6.8): the captured text, exactly as
-    // promised to the model (post byte-cap), so the user can verify what
-    // they are feeding it. Overlays the canvas but is never hit-testable —
-    // steering clicks pass straight through to the engine.
+    // Transient toolbar confirmation badge (e.g. copy count or reset), placed
+    // left of the ctx chip or Close when there is room.
+    if let Some(notice) = &chrome.notice {
+        let notice_px = 12.0f32;
+        let (glyphs, adv) = fonts.layout(notice.text, notice_px);
+        if let Some(rect) = toolbar_notice_rect(lw, ribbon.chip_rect.map(|r| r.x0), adv as f64 + 14.0)
+        {
+            let rr = RoundedRect::from_rect(rect, 6.0);
+            let (fill, edge, ink) = if notice.success {
+                (
+                    Color::from_rgba8(0x16, 0x38, 0x24, 215),
+                    Color::from_rgba8(0x4A, 0xDE, 0x80, 120),
+                    Color::from_rgb8(0x86, 0xEF, 0xAC),
+                )
+            } else {
+                (
+                    Color::from_rgba8(0xFF, 0xFF, 0xFF, 20),
+                    Color::from_rgba8(0xFF, 0xFF, 0xFF, 44),
+                    Color::from_rgb8(0xC8, 0xD0, 0xE4),
+                )
+            };
+            scene.fill(Fill::NonZero, t, fill, None, &rr);
+            scene.stroke(&Stroke::new(1.0), t, edge, None, &rr);
+            scene
+                .draw_glyphs(&fonts.font)
+                .font_size(notice_px)
+                .transform(
+                    t * Affine::translate((
+                        rect.x0 + 7.0,
+                        rect.center().y + notice_px as f64 * 0.35,
+                    )),
+                )
+                .brush(ink)
+                .draw(Fill::NonZero, glyphs.into_iter());
+        }
+    }
+
+    // Context preview / error panel (SPEC §6.8): overlays the canvas without
+    // intercepting steering clicks.
     if let Some(panel) = &ctx_view.panel {
         let panel_px = 14.0f32;
         let line_h = 18.0f64;
@@ -853,28 +1048,39 @@ pub fn build(
         }
     }
 
-    // Model + speed status pill, bottom-left (translucent backdrop keeps it
-    // readable over any box fill on both Wayland and X11).
+    // Model + interactive speed status pill, bottom-left (translucent backdrop
+    // keeps it readable over any box fill on both Wayland and X11).
     let model_label = engine.model_status_label();
     let status_text = status_pill_text(model_label, engine.speed_bits, engine.params.adaptive_speed);
     let status_px = 12.0f32;
     let (glyphs, adv) = fonts.layout(&status_text, status_px);
     let pill_x0 = 10.0;
-    let pill_y0 = lh - 32.0;
+    let pill_y0 = lh - 34.0;
     let pill_y1 = lh - 8.0;
-    let pill_x1 = pill_x0 + 22.0 + adv as f64 + 10.0;
-    let pill = RoundedRect::new(pill_x0, pill_y0, pill_x1, pill_y1, 6.0);
+    let text_end_x = pill_x0 + 21.0 + adv as f64;
+    let step_size = 18.0;
+    let step_gap = 4.0;
+    let with_steppers_x1 = text_end_x + 8.0 + step_size * 2.0 + step_gap + 5.0;
+    let show_steppers = with_steppers_x1 <= lw - 10.0;
+    let pill_x1 = if show_steppers {
+        with_steppers_x1
+    } else {
+        (text_end_x + 10.0).min(lw - 10.0)
+    };
+    let pill_rect = Rect::new(pill_x0, pill_y0, pill_x1, pill_y1);
+    ribbon.pill_rect = Some(pill_rect);
+    let pill = RoundedRect::from_rect(pill_rect, 6.0);
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgba8(0x0A, 0x0C, 0x13, 224),
+        Color::from_rgba8(0x0A, 0x0C, 0x13, 228),
         None,
         &pill,
     );
     scene.stroke(
         &Stroke::new(1.0),
         t,
-        Color::from_rgba8(0xFF, 0xFF, 0xFF, 36),
+        Color::from_rgba8(0xFF, 0xFF, 0xFF, 38),
         None,
         &pill,
     );
@@ -899,22 +1105,185 @@ pub fn build(
         )))
         .brush(Color::from_rgba8(0xE2, 0xE8, 0xF8, 232))
         .draw(Fill::NonZero, glyphs.into_iter());
+
+    if show_steppers {
+        let sy0 = pill_y0 + 4.0;
+        let sy1 = pill_y1 - 4.0;
+        let down_x0 = text_end_x + 8.0;
+        let down_rect = Rect::new(down_x0, sy0, down_x0 + step_size, sy1);
+        let up_x0 = down_rect.x1 + step_gap;
+        let up_rect = Rect::new(up_x0, sy0, up_x0 + step_size, sy1);
+        ribbon.speed_down_rect = Some(down_rect);
+        ribbon.speed_up_rect = Some(up_rect);
+
+        let minus_label = if fonts.has_glyph('\u{2212}') {
+            "\u{2212}"
+        } else {
+            "-"
+        };
+        for (rect, label, target) in [
+            (down_rect, minus_label, HitTarget::SpeedDown),
+            (up_rect, "+", HitTarget::SpeedUp),
+        ] {
+            let is_hov = hover == Some(target);
+            let rr = RoundedRect::from_rect(rect, 4.0);
+            scene.fill(
+                Fill::NonZero,
+                t,
+                Color::from_rgba8(0xFF, 0xFF, 0xFF, if is_hov { 54 } else { 20 }),
+                None,
+                &rr,
+            );
+            if is_hov {
+                scene.stroke(
+                    &Stroke::new(1.0),
+                    t,
+                    Color::from_rgba8(0xFF, 0xFF, 0xFF, 96),
+                    None,
+                    &rr,
+                );
+            }
+            let step_px = 13.0f32;
+            let (sglyphs, sadv) = fonts.layout(label, step_px);
+            scene
+                .draw_glyphs(&fonts.font)
+                .font_size(step_px)
+                .transform(t * Affine::translate((
+                    rect.center().x - sadv as f64 / 2.0,
+                    rect.center().y + step_px as f64 * 0.34,
+                )))
+                .brush(if is_hov {
+                    Color::from_rgb8(0xF8, 0xFA, 0xFF)
+                } else {
+                    Color::from_rgb8(0xC8, 0xD0, 0xE6)
+                })
+                .draw(Fill::NonZero, sglyphs.into_iter());
+        }
+    } else {
+        ribbon.speed_down_rect = None;
+        ribbon.speed_up_rect = None;
+    }
+
+    // Floating hover tooltip (only while disengaged and no preview/error panel
+    // is open, so typing is never obstructed).
+    if ctx_view.panel.is_none() {
+        if let Some(target) = hover {
+            if let (Some(tip), Some(anchor)) = (target_tooltip(target), target_rect(target, lw, ribbon))
+            {
+                let tip_px = 12.0f32;
+                let (tglyphs, tadv) = fonts.layout(tip, tip_px);
+                let tip_w = (tadv as f64 + 16.0).min((lw - 16.0).max(24.0));
+                let tip_h = 24.0;
+                let tip_x0 = (anchor.center().x - tip_w / 2.0)
+                    .clamp(8.0, (lw - 8.0 - tip_w).max(8.0));
+                let tip_y0 = match target {
+                    HitTarget::SpeedDown | HitTarget::SpeedUp => (pill_y0 - tip_h - 6.0).max(RIBBON_H + 4.0),
+                    _ => TOOLBAR_H + 4.0,
+                };
+                let tip_rect = RoundedRect::new(tip_x0, tip_y0, tip_x0 + tip_w, tip_y0 + tip_h, 6.0);
+                scene.fill(
+                    Fill::NonZero,
+                    t,
+                    Color::from_rgba8(0x09, 0x0B, 0x12, 242),
+                    None,
+                    &tip_rect,
+                );
+                scene.stroke(
+                    &Stroke::new(1.0),
+                    t,
+                    Color::from_rgba8(0x7A, 0xA2, 0xF7, 110),
+                    None,
+                    &tip_rect,
+                );
+                scene
+                    .draw_glyphs(&fonts.font)
+                    .font_size(tip_px)
+                    .transform(t * Affine::translate((
+                        tip_x0 + 8.0,
+                        tip_y0 + tip_h / 2.0 + tip_px as f64 * 0.35,
+                    )))
+                    .brush(Color::from_rgb8(0xE8, 0xEE, 0xFA))
+                    .draw(Fill::NonZero, tglyphs.into_iter());
+            }
+        }
+    }
 }
 
-/// Collapsed state: the small edge tab, with a centered chevron hinting "click
-/// to open". No engine data needed.
+#[derive(Clone, Copy)]
+enum ButtonTone {
+    Neutral,
+    Success,
+    Danger,
+}
+
+fn draw_toolbar_button_bg(
+    scene: &mut Scene,
+    t: Affine,
+    btn: Rect,
+    hovered: bool,
+    tone: ButtonTone,
+) {
+    let rr = RoundedRect::from_rect(btn, 6.0);
+    let (fill, stroke) = match (tone, hovered) {
+        (ButtonTone::Success, true) => (
+            Color::from_rgba8(0x4A, 0xDE, 0x80, 68),
+            Some(Color::from_rgba8(0x86, 0xEF, 0xAC, 170)),
+        ),
+        (ButtonTone::Success, false) => (
+            Color::from_rgba8(0x4A, 0xDE, 0x80, 44),
+            Some(Color::from_rgba8(0x4A, 0xDE, 0x80, 125)),
+        ),
+        (ButtonTone::Danger, true) => (
+            Color::from_rgba8(0xEF, 0x44, 0x44, 72),
+            Some(Color::from_rgba8(0xF8, 0x71, 0x71, 155)),
+        ),
+        (ButtonTone::Danger, false) => (Color::from_rgba8(0xFF, 0xFF, 0xFF, 22), None),
+        (ButtonTone::Neutral, true) => (
+            Color::from_rgba8(0xFF, 0xFF, 0xFF, 50),
+            Some(Color::from_rgba8(0xFF, 0xFF, 0xFF, 92)),
+        ),
+        (ButtonTone::Neutral, false) => (Color::from_rgba8(0xFF, 0xFF, 0xFF, 22), None),
+    };
+    scene.fill(Fill::NonZero, t, fill, None, &rr);
+    if let Some(edge) = stroke {
+        scene.stroke(&Stroke::new(1.0), t, edge, None, &rr);
+    }
+}
+
+/// Collapsed state: the small edge tab, with a left accent bar and centered
+/// chevron hinting "click to open". No engine data needed.
 ///
 /// The surface itself is opaque (vello presents with no alpha), so a rounded
 /// tab would leave the dark clear color showing in the corners. Instead fill
 /// the whole surface with the tab color.
-pub fn build_handle(scene: &mut Scene, fonts: &FontAssets, lw: f64, lh: f64, scale: f64) {
+pub fn build_handle(
+    scene: &mut Scene,
+    fonts: &FontAssets,
+    lw: f64,
+    lh: f64,
+    scale: f64,
+    hovered: bool,
+) {
     let t = Affine::scale(scale);
     scene.fill(
         Fill::NonZero,
         t,
-        Color::from_rgb8(0x24, 0x28, 0x38),
+        if hovered {
+            Color::from_rgb8(0x2B, 0x31, 0x48)
+        } else {
+            Color::from_rgb8(0x1E, 0x22, 0x32)
+        },
         None,
         &Rect::new(0.0, 0.0, lw, lh),
+    );
+    // Crisp left-edge accent stripe so the collapsed tab stands out clearly
+    // against dark desktop windows.
+    scene.fill(
+        Fill::NonZero,
+        t,
+        Color::from_rgba8(0x7A, 0xA2, 0xF7, if hovered { 245 } else { 165 }),
+        None,
+        &Rect::new(0.0, 0.0, 3.0, lh),
     );
     let font_px = (lw * 0.7) as f32;
     let handle_label = if fonts.has_glyph('\u{2039}') {
@@ -928,11 +1297,15 @@ pub fn build_handle(scene: &mut Scene, fonts: &FontAssets, lw: f64, lh: f64, sca
         .font_size(font_px)
         .transform(
             t * Affine::translate((
-                lw / 2.0 - adv as f64 / 2.0,
+                lw / 2.0 - adv as f64 / 2.0 + 1.0,
                 lh / 2.0 + font_px as f64 * 0.35,
             )),
         )
-        .brush(Color::from_rgb8(0xD8, 0xDC, 0xE8))
+        .brush(if hovered {
+            Color::from_rgb8(0xF8, 0xFA, 0xFF)
+        } else {
+            Color::from_rgb8(0xD8, 0xDC, 0xE8)
+        })
         .draw(Fill::NonZero, glyphs.into_iter());
 }
 
@@ -1049,11 +1422,12 @@ mod tests {
     use super::{
         box_label_baseline, box_left_edges, capture_button_rect, close_button_rect,
         collapse_button_rect, context_chip_hit, context_chip_rect, copy_button_rect,
-        reset_button_rect, ribbon_control_at, ribbon_text_rect, sanitize_panel_text,
-        wrap_panel_text, RibbonCache, RibbonControl, LABEL_PAD, MIN_CANVAS_W, RIBBON_TEXT_X,
+        cursor_role_at, hit_target_at, is_steering_point, reset_button_rect, ribbon_control_at,
+        ribbon_text_rect, sanitize_panel_text, toolbar_notice_rect, wrap_panel_text, CursorRole,
+        HitTarget, RibbonCache, RibbonControl, LABEL_PAD, MIN_CANVAS_W, RIBBON_TEXT_X,
     };
-    use crate::RIBBON_H;
-    use vello::kurbo::Point;
+    use crate::{RIBBON_H, TOOLBAR_H};
+    use vello::kurbo::{Point, Rect};
 
     const LW: f64 = 620.0;
 
@@ -1068,8 +1442,8 @@ mod tests {
             for button in [reset, collapse, copy, capture, close] {
                 assert!(button.x0 >= 0.0 && button.x1 <= lw, "within canvas width");
                 assert!(
-                    button.y0 >= 0.0 && button.y1 <= RIBBON_H,
-                    "within the ribbon"
+                    button.y0 >= 0.0 && button.y1 <= TOOLBAR_H,
+                    "within the top toolbar row"
                 );
             }
             assert!(reset.x1 < collapse.x0, "left controls do not overlap");
@@ -1079,22 +1453,66 @@ mod tests {
             assert!(reset.x0 < lw * 0.2, "reset is anchored to the left");
             assert!(close.x1 > lw * 0.8, "close is anchored to the right");
         }
-        assert!(
-            capture_button_rect().x1 < RIBBON_TEXT_X,
-            "left controls do not overlap ribbon text"
-        );
-        assert!(
-            ribbon_text_rect(LW, None).x1 <= close_button_rect(LW).x0,
-            "ribbon text is clipped before close"
-        );
+        // Dedicated text row sits cleanly below the toolbar controls across full width.
+        let text_row = ribbon_text_rect(LW);
+        assert!(text_row.y0 >= TOOLBAR_H && text_row.y1 <= RIBBON_H);
+        assert_eq!(text_row.x0, RIBBON_TEXT_X);
+        assert_eq!(text_row.x1, LW - RIBBON_TEXT_X);
+
         let chip = context_chip_rect(LW, 64.0).expect("chip fits on default column");
-        assert!(
-            ribbon_text_rect(LW, Some(chip.x0)).x1 <= chip.x0,
-            "ribbon text is clipped before the ctx chip"
-        );
+        assert!(chip.x1 < close_button_rect(LW).x0);
+        assert!(chip.y1 <= TOOLBAR_H);
+        let notice = toolbar_notice_rect(LW, Some(chip.x0), 90.0)
+            .expect("toolbar notice fits beside ctx chip on default column");
+        assert!(notice.x1 < chip.x0);
+        assert!(notice.x0 >= capture_button_rect().x1 + 6.0);
         assert!(
             context_chip_rect(MIN_CANVAS_W, 64.0).is_none(),
             "chip hides rather than overlapping left controls on narrow columns"
+        );
+    }
+
+    #[test]
+    fn ribbon_dead_space_and_status_pill_do_not_engage_steering() {
+        let ribbon = RibbonCache {
+            pill_rect: Some(Rect::new(10.0, 766.0, 180.0, 792.0)),
+            speed_down_rect: Some(Rect::new(132.0, 770.0, 150.0, 788.0)),
+            speed_up_rect: Some(Rect::new(154.0, 770.0, 172.0, 788.0)),
+            ..Default::default()
+        };
+
+        // Toolbar dead space (between buttons) and Row 2 text strip never steer.
+        assert!(!is_steering_point(&ribbon, Point::new(200.0, 18.0)));
+        assert!(!is_steering_point(&ribbon, Point::new(200.0, TOOLBAR_H + 16.0)));
+        // Status pill body never steers.
+        assert!(!is_steering_point(&ribbon, Point::new(40.0, 780.0)));
+        // Open canvas steers.
+        assert!(is_steering_point(&ribbon, Point::new(250.0, RIBBON_H + 40.0)));
+
+        // Cursor roles & speed stepper hit targets.
+        assert_eq!(
+            hit_target_at(true, LW, &ribbon, Point::new(140.0, 778.0)),
+            Some(HitTarget::SpeedDown)
+        );
+        assert_eq!(
+            hit_target_at(true, LW, &ribbon, Point::new(162.0, 778.0)),
+            Some(HitTarget::SpeedUp)
+        );
+        assert_eq!(
+            cursor_role_at(true, LW, &ribbon, reset_button_rect().center()),
+            CursorRole::Pointer
+        );
+        assert_eq!(
+            cursor_role_at(true, LW, &ribbon, Point::new(200.0, TOOLBAR_H + 16.0)),
+            CursorRole::Default
+        );
+        assert_eq!(
+            cursor_role_at(true, LW, &ribbon, Point::new(250.0, RIBBON_H + 40.0)),
+            CursorRole::Crosshair
+        );
+        assert_eq!(
+            cursor_role_at(false, 28.0, &ribbon, Point::new(14.0, 55.0)),
+            CursorRole::Pointer
         );
     }
 

@@ -24,8 +24,11 @@ use vello::peniko::Color;
 use vello::util::{RenderContext, RenderSurface};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
 
-/// Height of the committed-text ribbon (logical px).
-pub const RIBBON_H: f64 = 56.0;
+/// Height of the top toolbar row inside the ribbon (logical px).
+pub const TOOLBAR_H: f64 = 38.0;
+/// Total height of the two-row header (toolbar + dedicated committed-text
+/// strip, logical px).
+pub const RIBBON_H: f64 = 80.0;
 /// Origin line: pointer right of this fraction of the canvas zooms in,
 /// left of it zooms out.
 pub const ORIGIN_X_FRAC: f64 = 0.18;
@@ -45,8 +48,26 @@ pub const HANDLE_H: u32 = 110;
 pub const CONTEXT_MAX_BYTES: usize = 16 * 1024;
 /// How long the context preview panel stays up after a capture.
 const CONTEXT_PREVIEW_SECS: f64 = 6.0;
-/// How long a capture-failure message stays up.
+/// How long a capture-failure or copy-failure message stays up.
 const CONTEXT_ERROR_SECS: f64 = 5.0;
+/// How long a toolbar action confirmation badge (copy/reset) stays up.
+const NOTICE_SECS: f64 = 2.0;
+
+struct ToolbarNotice {
+    text: String,
+    success: bool,
+    highlight_copy: bool,
+    until: Instant,
+}
+
+/// Action requested by `Core::handle_left_press` for the window shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PressOutcome {
+    None,
+    Redraw,
+    SetVisible(bool),
+    Quit,
+}
 
 /// The captured context block (SPEC §6.8) as the UI promised it to the model.
 pub struct ContextState {
@@ -87,9 +108,12 @@ pub(crate) struct Core {
     pub engine: Engine,
     pub fonts: font::FontAssets,
     pub scene: Scene,
-    /// Hit-test cache for the ctx chip (SPEC §6.8); frontends read it.
+    /// Hit-test cache for dynamic chrome targets (ctx chip, speed pill);
+    /// frontends and `Core` read it.
     pub(crate) ribbon: scene::RibbonCache,
     pub cursor: (f64, f64),
+    pub cursor_inside: bool,
+    pub(crate) hover: Option<scene::HitTarget>,
     pub engaged: bool,
     /// Whether the OSK is expanded. When false the engine is frozen and only
     /// the collapsed handle is drawn (SPEC §7.3: dismissible overlay).
@@ -100,8 +124,11 @@ pub(crate) struct Core {
     clipboard: Option<arboard::Clipboard>,
     /// Active context block (SPEC §6.8), shown as a ribbon chip.
     context: Option<ContextState>,
-    /// Transient capture-failure message shown in place of the preview.
-    flash: Option<(String, Instant)>,
+    /// Transient error panel (`(title, detail, deadline)`), shared by context
+    /// capture and clipboard copy failures.
+    flash: Option<(&'static str, String, Instant)>,
+    /// Transient toolbar confirmation badge (copy count, reset).
+    notice: Option<ToolbarNotice>,
     last_frame: Instant,
 }
 
@@ -113,12 +140,15 @@ impl Core {
             scene: Scene::new(),
             ribbon: scene::RibbonCache::default(),
             cursor: (0.0, 0.0),
+            cursor_inside: false,
+            hover: None,
             engaged: false,
             visible: true,
             sink,
             clipboard: None,
             context: None,
             flash: None,
+            notice: None,
             last_frame: Instant::now(),
         })
     }
@@ -133,6 +163,120 @@ impl Core {
         self.visible && (self.engaged || self.engine.is_animating())
     }
 
+    /// Update pointer position, refresh hover state, and return
+    /// `(hover_changed, cursor_role)` so shells redraw only on hover
+    /// transitions while idle and keep cursor shapes in sync.
+    pub(crate) fn update_pointer(
+        &mut self,
+        lw: f64,
+        pos: (f64, f64),
+    ) -> (bool, scene::CursorRole) {
+        self.cursor = pos;
+        self.cursor_inside = true;
+        let point = vello::kurbo::Point::new(pos.0, pos.1);
+        let next_hover = if self.engaged {
+            None
+        } else {
+            scene::hit_target_at(self.visible, lw, &self.ribbon, point)
+        };
+        let changed = self.hover != next_hover;
+        self.hover = next_hover;
+        let role = if self.engaged {
+            scene::CursorRole::Crosshair
+        } else {
+            scene::cursor_role_at(self.visible, lw, &self.ribbon, point)
+        };
+        (changed, role)
+    }
+
+    /// Handle pointer leaving the surface: disengage steering and clear hover.
+    /// Returns whether a redraw is needed.
+    pub(crate) fn pointer_left(&mut self) -> bool {
+        self.cursor_inside = false;
+        let mut redraw = false;
+        if self.engaged {
+            self.engaged = false;
+            redraw = true;
+        }
+        if self.hover.take().is_some() {
+            redraw = true;
+        }
+        redraw
+    }
+
+    /// Unified primary-button click router shared by both window frontends.
+    /// Clicking dead space in the ribbon header or status pill never engages
+    /// stray steering.
+    pub(crate) fn handle_left_press(&mut self, lw: f64) -> PressOutcome {
+        if !self.visible {
+            self.hover = None;
+            return PressOutcome::SetVisible(true);
+        }
+        let point = vello::kurbo::Point::new(self.cursor.0, self.cursor.1);
+        match scene::hit_target_at(self.visible, lw, &self.ribbon, point) {
+            Some(scene::HitTarget::ContextChip) => {
+                self.toggle_context_preview();
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::Collapse)) => {
+                self.hover = None;
+                PressOutcome::SetVisible(false)
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::Reset)) => {
+                self.reset_with_notice();
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::Copy)) => {
+                self.engaged = false;
+                self.copy_with_feedback();
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::CaptureContext)) => {
+                self.engaged = false;
+                self.capture_context();
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Ribbon(scene::RibbonControl::Close)) => {
+                self.engaged = false;
+                PressOutcome::Quit
+            }
+            Some(scene::HitTarget::SpeedDown) => {
+                self.engaged = false;
+                self.adjust_speed(-0.5);
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::SpeedUp) => {
+                self.engaged = false;
+                self.adjust_speed(0.5);
+                PressOutcome::Redraw
+            }
+            Some(scene::HitTarget::Handle) => PressOutcome::SetVisible(true),
+            None => {
+                if scene::is_steering_point(&self.ribbon, point) {
+                    self.engaged = true;
+                    self.hover = None;
+                    PressOutcome::Redraw
+                } else {
+                    PressOutcome::None
+                }
+            }
+        }
+    }
+
+    /// Unified secondary-button click router: right-clicking the ctx chip
+    /// clears the context block without resetting typed text.
+    pub(crate) fn handle_right_press(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let point = vello::kurbo::Point::new(self.cursor.0, self.cursor.1);
+        if scene::context_chip_hit(&self.ribbon, point) {
+            self.clear_context();
+            return true;
+        }
+        false
+    }
+
     /// Reset the engine to its start state and drop any in-progress steering.
     /// Text already injected into the target app is left untouched (SPEC §7).
     /// The captured context block goes too: `Engine::reset` clears it on the
@@ -142,6 +286,49 @@ impl Core {
         self.context = None;
         self.flash = None;
         self.engaged = false;
+    }
+
+    fn reset_with_notice(&mut self) {
+        self.reset();
+        self.notice = Some(ToolbarNotice {
+            text: "Reset".into(),
+            success: false,
+            highlight_copy: false,
+            until: Instant::now() + Duration::from_secs_f64(1.4),
+        });
+    }
+
+    /// Copy finalized text and show a clear confirmation badge (or surface
+    /// clipboard errors in the error panel instead of failing silently).
+    fn copy_with_feedback(&mut self) {
+        let chars = self.engine.committed_text().chars().count();
+        match self.copy_committed_text() {
+            Ok(()) => {
+                self.flash = None;
+                let text = if chars == 0 {
+                    "Nothing to copy".into()
+                } else if self.fonts.has_glyph('\u{2713}') {
+                    format!("\u{2713} Copied {chars}")
+                } else {
+                    format!("Copied {chars}")
+                };
+                self.notice = Some(ToolbarNotice {
+                    text,
+                    success: chars > 0,
+                    highlight_copy: chars > 0,
+                    until: Instant::now() + Duration::from_secs_f64(NOTICE_SECS),
+                });
+            }
+            Err(error) => {
+                eprintln!("keyb: could not copy text: {error:#}");
+                self.notice = None;
+                self.flash = Some((
+                    "copy failed",
+                    format!("{error:#}"),
+                    Instant::now() + Duration::from_secs_f64(CONTEXT_ERROR_SECS),
+                ));
+            }
+        }
     }
 
     /// Capture the primary selection (falling back to the clipboard) as the
@@ -164,6 +351,7 @@ impl Core {
             }
             Err(error) => {
                 self.flash = Some((
+                    "context capture failed",
                     format!("{error:#}"),
                     Instant::now() + Duration::from_secs_f64(CONTEXT_ERROR_SECS),
                 ));
@@ -255,8 +443,9 @@ impl Core {
         self.scene.reset();
         if !self.visible {
             // Frozen: no engine step, no commits — just the collapsed handle.
-            self.ribbon.clear_chip();
-            scene::build_handle(&mut self.scene, &self.fonts, lw, lh, scale);
+            self.ribbon.clear_interactive();
+            let hovered = self.hover == Some(scene::HitTarget::Handle);
+            scene::build_handle(&mut self.scene, &self.fonts, lw, lh, scale, hovered);
             return;
         }
 
@@ -267,7 +456,11 @@ impl Core {
             (self.sink)(ev);
         }
 
-        let ctx_view = context_view(&self.context, &self.flash, self.engaged);
+        let chrome = scene::ChromeView {
+            ctx: context_view(&self.context, &self.flash, self.engaged),
+            notice: notice_view(&self.notice, now),
+            hover: if self.engaged { None } else { self.hover },
+        };
         scene::build(
             &mut self.scene,
             &mut self.ribbon,
@@ -276,9 +469,18 @@ impl Core {
             (lw, lh, scale),
             input,
             self.cursor,
-            ctx_view,
+            chrome,
         );
     }
+}
+
+fn notice_view<'a>(notice: &'a Option<ToolbarNotice>, now: Instant) -> Option<scene::NoticeView<'a>> {
+    let n = notice.as_ref()?;
+    (now < n.until).then_some(scene::NoticeView {
+        text: n.text.as_str(),
+        success: n.success,
+        highlight_copy: n.highlight_copy,
+    })
 }
 
 /// Adjust the engine's speed (and adaptive speed cap when auto speed control
@@ -303,16 +505,16 @@ fn adjust_engine_speed(engine: &mut Engine, delta: f64) {
 /// borrow the scene and ribbon mutably at the same time.
 fn context_view<'a>(
     context: &'a Option<ContextState>,
-    flash: &'a Option<(String, Instant)>,
+    flash: &'a Option<(&'static str, String, Instant)>,
     engaged: bool,
 ) -> scene::CtxView<'a> {
     let now = Instant::now();
-    if let Some((msg, until)) = flash {
+    if let Some((title, msg, until)) = flash {
         if now < *until {
             return scene::CtxView {
                 chip: context.as_ref().map(|c| c.chars),
                 panel: Some(scene::PanelView {
-                    title: "context capture failed".into(),
+                    title: (*title).into(),
                     body: msg.as_str(),
                     error: true,
                 }),
@@ -598,7 +800,11 @@ mod context_tests {
             Instant::now() + Duration::from_secs(10),
             false,
         ));
-        let flash = Some(("boom".into(), Instant::now() + Duration::from_secs(5)));
+        let flash = Some((
+            "context capture failed",
+            "boom".into(),
+            Instant::now() + Duration::from_secs(5),
+        ));
         let v = context_view(&context, &flash, false);
         assert_eq!(v.chip, Some(5));
         let panel = v.panel.expect("error panel");
@@ -615,7 +821,11 @@ mod context_tests {
             Instant::now() + Duration::from_secs(10),
             false,
         ));
-        let flash = Some(("boom".into(), Instant::now() - Duration::from_secs(1)));
+        let flash = Some((
+            "context capture failed",
+            "boom".into(),
+            Instant::now() - Duration::from_secs(1),
+        ));
         let v = context_view(&context, &flash, false);
         let panel = v.panel.expect("preview");
         assert!(!panel.error);

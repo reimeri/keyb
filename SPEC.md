@@ -577,11 +577,13 @@ chip pins or dismisses it, right-clicking drops the block. Failures flash for
 - **Text LOD**: labels fade in smoothly from box height 12 px to 23 px, at font
   size `0.55 × height` clamped to 11.5–64 px (so glyph scaling saturates around
   116 px of box height). Below 12 px boxes are color-only.
-- **Committed text ribbon along the top edge** (56 px), showing the tail that
-  fits, plus a caret (blue normally, shifting to warm amber while zooming
-  backward to undo). The design called for a left-edge ribbon and a separate
-  full-sentence echo strip; the built UI has one top ribbon and **no echo strip**.
-- **Pending preview** (M1 finding): the ribbon also shows, dimmed past the
+- **Two-row top ribbon** (80 px total): a compact 38 px toolbar row for
+  controls, transient action notices (e.g. copy count or reset), and the
+  `ctx N` chip, above a dedicated full-width 42 px committed-text strip showing
+  the tail that fits plus a caret (blue normally, shifting to warm amber while
+  zooming backward to undo). Clicking dead space in the ribbon header or inside
+  the bottom-left status pill never engages steering.
+- **Pending preview** (M1 finding): the text strip also shows, dimmed past the
   caret, the uncommitted text under the crosshair path, and the boxes on that
   path get a bright edge. Letters appear the instant they are steered over;
   the commit debounce then merely brightens them. Without this, users can't
@@ -592,16 +594,20 @@ chip pins or dismisses it, right-clicking drops the block. Failures flash for
   crossing left of the origin line past a small deadband (`dx < -0.02`) switches
   to warm amber with a solid amber origin line, a subtle tinted left zone, and a
   compact `← UNDO` pill.
-- Five on-canvas controls in the ribbon: **↺** resets the engine (§5.2), **›**
-  collapses the OSK to an edge handle (§7.3), **⎘** copies all finalized
-  committed text (excluding the dim pending preview) to the system clipboard,
+- Five on-canvas controls in the top toolbar: **↺** resets the engine (§5.2),
+  **›** collapses the OSK to an accented edge handle (§7.3), **⎘** copies all
+  finalized committed text (excluding the dim pending preview) to the system
+  clipboard with inline confirmation (or surfaces errors in the failure panel),
   and **⧉** captures the primary selection (clipboard as fallback) as the LLM's
   auxiliary context block (§6.8) at top-left; **×** at top-right quits keyb
-  completely. Native Wayland copy uses `ext-data-control`/`wlr-data-control`,
-  falling back to X11 clipboard access when available and logging an error
-  otherwise. A translucent bottom-left status pill shows the active model
-  (`LLM` or `PPM` with status dot) and current speed (plus `auto` when adaptive
-  speed is enabled).
+  completely. Interactive controls respond to hover with highlights, pointer
+  cursors (`Pointer` over controls/handle, `Crosshair` over the canvas,
+  `Default` over ribbon text), and floating hover tooltips while disengaged.
+  Native Wayland copy uses `ext-data-control`/`wlr-data-control`, falling back
+  to X11 clipboard access when available and surfacing errors in the UI and on
+  stderr otherwise. A translucent bottom-left status pill shows the active model
+  (`LLM` or `PPM` with status dot), current speed (plus `auto` when adaptive
+  speed is enabled), and clickable `−`/`+` speed steppers.
 
 ### 7.2 Frame loop
 

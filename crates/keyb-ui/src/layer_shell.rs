@@ -45,8 +45,16 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
 };
 
-use crate::scene::{context_chip_hit, ribbon_control_at, RibbonControl};
-use crate::{osk_width, Core, Gpu, RenderOutcome, HANDLE_H, HANDLE_W};
+use crate::scene::CursorRole;
+use crate::{osk_width, Core, Gpu, PressOutcome, RenderOutcome, HANDLE_H, HANDLE_W};
+
+fn cursor_icon(role: CursorRole) -> CursorIcon {
+    match role {
+        CursorRole::Default => CursorIcon::Default,
+        CursorRole::Pointer => CursorIcon::Pointer,
+        CursorRole::Crosshair => CursorIcon::Crosshair,
+    }
+}
 
 /// Left mouse button, evdev code (input-event-codes.h BTN_LEFT).
 const BTN_LEFT: u32 = 0x110;
@@ -132,6 +140,7 @@ struct AppState {
     compositor: CompositorState,
     layer_shell: LayerShell,
     pointer: Option<ThemedPointer>,
+    cursor_role: Option<CursorRole>,
     /// Logical size from the last configure.
     width: u32,
     height: u32,
@@ -408,11 +417,23 @@ impl AppState {
         }
         self.core.visible = vis;
         self.core.engaged = false;
+        self.core.hover = None;
+        self.cursor_role = None;
         if !vis {
-            self.core.ribbon.clear_chip();
+            self.core.ribbon.clear_interactive();
             self.idle_poll_at = None;
         }
         self.apply_layer_visibility();
+    }
+
+    fn apply_cursor(&mut self, conn: &Connection, role: CursorRole, force: bool) {
+        if !force && self.cursor_role == Some(role) {
+            return;
+        }
+        self.cursor_role = Some(role);
+        if let Some(p) = &self.pointer {
+            let _ = p.set_cursor(conn, cursor_icon(role));
+        }
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -668,67 +689,47 @@ impl PointerHandler for AppState {
             }
             match ev.kind {
                 PointerEventKind::Enter { .. } => {
-                    self.core.cursor = ev.position;
-                    if let Some(p) = &self.pointer {
-                        let _ = p.set_cursor(conn, CursorIcon::Default);
+                    let (hover_changed, role) =
+                        self.core.update_pointer(self.width as f64, ev.position);
+                    if hover_changed {
+                        self.needs_redraw = true;
                     }
+                    self.apply_cursor(conn, role, true);
                 }
                 PointerEventKind::Leave { .. } => {
                     // No pointer capture yet: a drag that escapes the strip
                     // must not stay engaged forever.
-                    if self.core.engaged {
-                        self.core.engaged = false;
+                    self.cursor_role = None;
+                    if self.core.pointer_left() {
                         self.needs_redraw = true;
                     }
                 }
-                PointerEventKind::Motion { .. } => self.core.cursor = ev.position,
-                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    let (cx, cy) = self.core.cursor;
-                    if !self.core.visible {
-                        // Any tap on the collapsed handle reopens the OSK.
-                        self.set_visible(true);
-                    } else if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy))
-                    {
-                        self.core.toggle_context_preview();
+                PointerEventKind::Motion { .. } => {
+                    let (hover_changed, role) =
+                        self.core.update_pointer(self.width as f64, ev.position);
+                    if hover_changed {
                         self.needs_redraw = true;
-                    } else {
-                        match ribbon_control_at(self.width as f64, vello::kurbo::Point::new(cx, cy))
-                        {
-                            Some(RibbonControl::Collapse) => self.set_visible(false),
-                            Some(RibbonControl::Reset) => {
-                                self.core.reset();
-                                self.needs_redraw = true;
-                            }
-                            Some(RibbonControl::Copy) => {
-                                self.core.engaged = false;
-                                if let Err(error) = self.core.copy_committed_text() {
-                                    eprintln!("keyb: could not copy text: {error:#}");
-                                }
-                                self.needs_redraw = true;
-                            }
-                            Some(RibbonControl::CaptureContext) => {
-                                self.core.engaged = false;
-                                self.core.capture_context();
-                                self.needs_redraw = true;
-                            }
-                            Some(RibbonControl::Close) => {
-                                self.core.engaged = false;
-                                self.close_requested = true;
-                                self.exit = true;
-                            }
-                            None => {
-                                self.core.engaged = true;
-                                self.needs_redraw = true;
-                            }
+                    }
+                    self.apply_cursor(conn, role, false);
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    match self.core.handle_left_press(self.width as f64) {
+                        PressOutcome::None => {}
+                        PressOutcome::Redraw => {
+                            self.needs_redraw = true;
+                            let (_, role) =
+                                self.core.update_pointer(self.width as f64, self.core.cursor);
+                            self.apply_cursor(conn, role, false);
+                        }
+                        PressOutcome::SetVisible(vis) => self.set_visible(vis),
+                        PressOutcome::Quit => {
+                            self.close_requested = true;
+                            self.exit = true;
                         }
                     }
                 }
-                PointerEventKind::Press { button, .. }
-                    if button == BTN_RIGHT && self.core.visible =>
-                {
-                    let (cx, cy) = self.core.cursor;
-                    if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
-                        self.core.clear_context();
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    if self.core.handle_right_press() {
                         self.needs_redraw = true;
                     }
                 }
@@ -736,6 +737,9 @@ impl PointerHandler for AppState {
                     if self.core.engaged {
                         self.core.engaged = false;
                         self.needs_redraw = true;
+                        let (_, role) =
+                            self.core.update_pointer(self.width as f64, self.core.cursor);
+                        self.apply_cursor(conn, role, false);
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } if self.core.visible => {
@@ -999,6 +1003,7 @@ fn setup(core: Core) -> Result<Setup, LayerError> {
             layer: parts.layer,
             pending_layer: None,
             pointer: None,
+            cursor_role: None,
             render_surface: Some(render_surface),
             width: w,
             height: h,

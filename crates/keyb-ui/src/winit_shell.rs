@@ -16,10 +16,18 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::scene::{context_chip_hit, ribbon_control_at, RibbonControl, MIN_CANVAS_W};
-use crate::{osk_width, Core, Gpu, HANDLE_H, HANDLE_W, RIBBON_H};
+use crate::scene::{CursorRole, MIN_CANVAS_W};
+use crate::{osk_width, Core, Gpu, PressOutcome, HANDLE_H, HANDLE_W, RIBBON_H};
+
+fn cursor_icon(role: CursorRole) -> CursorIcon {
+    match role {
+        CursorRole::Default => CursorIcon::Default,
+        CursorRole::Pointer => CursorIcon::Pointer,
+        CursorRole::Crosshair => CursorIcon::Crosshair,
+    }
+}
 
 /// Idle poll interval while expanded and disengaged so async LM upgrades and
 /// transient previews still land without spinning at 100% CPU/GPU.
@@ -73,6 +81,7 @@ struct App {
     dirty: bool,
     /// Next idle wakeup while expanded and disengaged.
     idle_poll_at: Option<Instant>,
+    cursor_role: Option<CursorRole>,
 }
 
 impl App {
@@ -161,65 +170,48 @@ impl App {
         }
         self.core.visible = visible;
         self.core.engaged = false;
+        self.core.hover = None;
+        self.cursor_role = None;
         if !visible {
-            self.core.ribbon.clear_chip();
+            self.core.ribbon.clear_interactive();
             self.idle_poll_at = None;
         }
         self.dirty = true;
     }
 
-    /// Left-button press: activate a ribbon control / edge handle, otherwise
-    /// engage steering (mirrors the layer-shell frontend).
+    fn apply_cursor(&mut self, role: CursorRole) {
+        if self.cursor_role == Some(role) {
+            return;
+        }
+        self.cursor_role = Some(role);
+        if let Some(state) = &self.state {
+            state.window.set_cursor(cursor_icon(role));
+        }
+    }
+
+    /// Left-button press: route via `Core` so behavior matches layer-shell
+    /// exactly.
     fn press(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = &self.state else { return };
-        let scale = state.window.scale_factor();
-        let lw = state.window.inner_size().width as f64 / scale;
-        let (cx, cy) = self.core.cursor;
-        if !self.core.visible {
-            self.set_visible(true);
-        } else if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
-            self.core.toggle_context_preview();
-            self.dirty = true;
-        } else {
-            match ribbon_control_at(lw, vello::kurbo::Point::new(cx, cy)) {
-                Some(RibbonControl::Collapse) => self.set_visible(false),
-                Some(RibbonControl::Reset) => {
-                    self.core.reset();
-                    self.dirty = true;
-                }
-                Some(RibbonControl::Copy) => {
-                    self.core.engaged = false;
-                    if let Err(error) = self.core.copy_committed_text() {
-                        eprintln!("keyb: could not copy text: {error:#}");
-                    }
-                    self.dirty = true;
-                }
-                Some(RibbonControl::CaptureContext) => {
-                    self.core.engaged = false;
-                    self.core.capture_context();
-                    self.dirty = true;
-                }
-                Some(RibbonControl::Close) => {
-                    self.core.engaged = false;
-                    event_loop.exit();
-                }
-                None => {
-                    self.core.engaged = true;
-                    self.dirty = true;
-                }
+        let lw = match &self.state {
+            Some(state) => state.window.inner_size().width as f64 / state.window.scale_factor(),
+            None => return,
+        };
+        match self.core.handle_left_press(lw) {
+            PressOutcome::None => {}
+            PressOutcome::Redraw => {
+                self.dirty = true;
+                let (_, role) = self.core.update_pointer(lw, self.core.cursor);
+                self.apply_cursor(role);
             }
+            PressOutcome::SetVisible(vis) => self.set_visible(vis),
+            PressOutcome::Quit => event_loop.exit(),
         }
     }
 
     /// Right-button press: clears the context block when the ctx chip is hit
     /// (SPEC §6.8); anywhere else it does nothing.
     fn right_press(&mut self) {
-        if !self.core.visible {
-            return;
-        }
-        let (cx, cy) = self.core.cursor;
-        if context_chip_hit(&self.core.ribbon, vello::kurbo::Point::new(cx, cy)) {
-            self.core.clear_context();
+        if self.core.handle_right_press() {
             self.dirty = true;
         }
     }
@@ -296,16 +288,26 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(state) = &self.state {
-                    let scale = state.window.scale_factor();
-                    self.core.cursor = (position.x / scale, position.y / scale);
+                let geom = self.state.as_ref().map(|s| {
+                    let scale = s.window.scale_factor();
+                    (
+                        s.window.inner_size().width as f64 / scale,
+                        (position.x / scale, position.y / scale),
+                    )
+                });
+                if let Some((lw, pos)) = geom {
+                    let (hover_changed, role) = self.core.update_pointer(lw, pos);
+                    if hover_changed {
+                        self.dirty = true;
+                    }
+                    self.apply_cursor(role);
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 // No pointer capture yet: a drag that escapes the window
                 // would otherwise stay engaged forever.
-                if self.core.engaged {
-                    self.core.engaged = false;
+                self.cursor_role = None;
+                if self.core.pointer_left() {
                     self.dirty = true;
                 }
             }
@@ -316,6 +318,14 @@ impl ApplicationHandler for App {
                     } else if self.core.engaged {
                         self.core.engaged = false;
                         self.dirty = true;
+                        let lw = self
+                            .state
+                            .as_ref()
+                            .map(|s| s.window.inner_size().width as f64 / s.window.scale_factor());
+                        if let Some(lw) = lw {
+                            let (_, role) = self.core.update_pointer(lw, self.core.cursor);
+                            self.apply_cursor(role);
+                        }
                     }
                 }
                 MouseButton::Right if state == ElementState::Pressed => self.right_press(),
@@ -402,6 +412,7 @@ pub fn run(core: Core, osk: bool) -> Result<()> {
         expanded_bounds: None,
         dirty: true,
         idle_poll_at: None,
+        cursor_role: None,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
