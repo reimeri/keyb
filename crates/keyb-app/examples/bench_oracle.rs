@@ -41,6 +41,19 @@ impl<L: LanguageModel> LanguageModel for Instrumented<L> {
         self.inner.predict(context)
     }
 
+    fn predict_with_priority(&mut self, context: &[u8], priority: f32) -> Vec<f64> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.inner.predict_with_priority(context, priority)
+    }
+
+    fn update_priorities(&mut self, priorities: &[(Vec<u8>, f32)]) {
+        self.inner.update_priorities(priorities);
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.inner.has_pending_work()
+    }
+
     fn poll_upgrades(&mut self) -> Vec<(Vec<u8>, Vec<f64>)> {
         let u = self.inner.poll_upgrades();
         self.upgrades.fetch_add(u.len(), Ordering::Relaxed);

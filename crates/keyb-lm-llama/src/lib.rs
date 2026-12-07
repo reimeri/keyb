@@ -40,10 +40,37 @@ pub struct LlamaConfig {
     pub n_ctx: u32,
     /// Live KV branches beyond the pinned preamble (SPEC §6.5).
     pub max_branches: usize,
-    /// PPM share in the blend: p = (1-λ)·llm + λ·ppm (SPEC §6.3).
+    /// PPM share ceiling in the blend: p = (1-λ_eff)·llm + λ_eff·ppm (SPEC §6.3).
     pub lambda: f64,
     /// Per-symbol probability floor after blending.
     pub p_min: f64,
+    /// Number of transformer/recurrent layers to offload to GPU.
+    /// `None` auto-offloads all layers when llama.cpp was built with a GPU
+    /// backend and a compatible device is available; `Some(0)` forces CPU-only.
+    pub n_gpu_layers: Option<u32>,
+}
+
+fn parse_gpu_layers(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("cpu")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+    {
+        return Some(0);
+    }
+    if s.eq_ignore_ascii_case("all") {
+        return Some(u32::MAX);
+    }
+    match s.parse::<u32>() {
+        Ok(n) => Some(n),
+        Err(_) => {
+            eprintln!("keyb-lm-llama: ignoring invalid KEYB_GPU_LAYERS={s:?}");
+            None
+        }
+    }
 }
 
 impl Default for LlamaConfig {
@@ -57,6 +84,7 @@ impl Default for LlamaConfig {
             max_branches: 32,
             lambda: 0.05,
             p_min: 1e-4,
+            n_gpu_layers: parse_gpu_layers(std::env::var("KEYB_GPU_LAYERS").ok().as_deref()),
         }
     }
 }
@@ -124,6 +152,37 @@ impl std::fmt::Display for LlamaLmError {
 
 impl std::error::Error for LlamaLmError {}
 
+/// Reference entropy (bits) at which PPM smoothing reaches its full `lambda`
+/// ceiling. Word boundaries in English typically sit around 3.0–3.5 bits,
+/// whereas confident mid-word continuations sit below 0.5 bits.
+const CONFIDENCE_ENTROPY_REF_BITS: f64 = 3.0;
+/// Minimum fraction of `lambda` retained at zero LLM entropy: cuts probability
+/// loss on confident continuations ~10× while keeping PPM recovery alive.
+const CONFIDENCE_LAMBDA_MIN_FRAC: f64 = 0.1;
+
+/// Compute the confidence-adjusted PPM smoothing weight for a raw LLM
+/// distribution. Peaked (low-entropy) LLM predictions shrink `lambda` down
+/// toward `0.1 * max_lambda`, while uncertain (high-entropy) predictions retain
+/// the full `max_lambda`. An all-zero LLM vector degrades to `1.0` (PPM alone).
+fn adaptive_lambda(llm: &[f64], max_lambda: f64) -> f64 {
+    let llm_sum: f64 = llm.iter().sum();
+    if llm_sum <= 0.0 || !llm_sum.is_finite() {
+        return 1.0;
+    }
+    let max_entropy = (llm.len().max(2) as f64).log2();
+    let ref_entropy = CONFIDENCE_ENTROPY_REF_BITS.min(max_entropy).max(1e-6);
+    let mut entropy = 0.0;
+    for &raw in llm {
+        if raw > 0.0 {
+            let p = raw / llm_sum;
+            entropy -= p * p.log2();
+        }
+    }
+    let uncertainty = (entropy / ref_entropy).clamp(0.0, 1.0);
+    let scale = CONFIDENCE_LAMBDA_MIN_FRAC + (1.0 - CONFIDENCE_LAMBDA_MIN_FRAC) * uncertainty;
+    (max_lambda * scale).clamp(0.0, 1.0)
+}
+
 impl LlamaLm {
     /// Spawns the inference worker and blocks until the model is loaded and
     /// the preamble branch is warm (cold-start budget: SPEC §10).
@@ -159,16 +218,18 @@ impl LlamaLm {
         })
     }
 
-    /// SPEC §6.3: p = (1-λ)·llm + λ·ppm, floored at p_min, renormalized.
-    /// An all-zero LLM answer (everything out-of-alphabet) degrades to PPM.
+    /// SPEC §6.3: p = (1-λ_eff)·llm + λ_eff·ppm, floored at p_min, renormalized,
+    /// where λ_eff scales down with LLM confidence (low Shannon entropy) and
+    /// degrades to 1.0 (PPM alone) when the LLM mass is all out-of-alphabet.
     fn blend(&mut self, ctx: &[u8], llm: &[f64]) -> Vec<f64> {
         let ppm = self.ppm.predict(ctx);
         let llm_sum: f64 = llm.iter().sum();
-        let lambda = if llm_sum > 0.0 { self.lambda } else { 1.0 };
+        let lambda = adaptive_lambda(llm, self.lambda);
+        let inv_llm_sum = if llm_sum > 0.0 { 1.0 / llm_sum } else { 0.0 };
         let mut p: Vec<f64> = llm
             .iter()
             .zip(&ppm)
-            .map(|(&l, &q)| ((1.0 - lambda) * l + lambda * q).max(self.p_min))
+            .map(|(&l, &q)| ((1.0 - lambda) * (l * inv_llm_sum) + lambda * q).max(self.p_min))
             .collect();
         let sum: f64 = p.iter().sum();
         for v in p.iter_mut() {
@@ -200,6 +261,10 @@ impl LlamaLm {
 
 impl LanguageModel for LlamaLm {
     fn predict(&mut self, context: &[u8]) -> Vec<f64> {
+        self.predict_with_priority(context, 1.0)
+    }
+
+    fn predict_with_priority(&mut self, context: &[u8], priority: f32) -> Vec<f64> {
         if let Some(raw) = self.cache.get(context).cloned() {
             return self.blend(context, &raw);
         }
@@ -208,12 +273,32 @@ impl LanguageModel for LlamaLm {
         if !self.pending.contains(context)
             && self.send(ToWorker::Predict {
                 ctx: context.to_vec(),
+                priority,
             })
         {
             self.pending.insert(context.to_vec());
         }
         // Deadline missed by definition (nothing cached): PPM alone (§6.3).
         self.ppm.predict(context)
+    }
+
+    fn update_priorities(&mut self, priorities: &[(Vec<u8>, f32)]) {
+        // Keep the control channel roomy for Predict/Hint/Cancel/SetContext.
+        if self.pending.is_empty() || self.tx.len() >= 128 {
+            return;
+        }
+        let items: Vec<(Vec<u8>, f32)> = priorities
+            .iter()
+            .filter(|(ctx, _)| self.pending.contains(ctx))
+            .cloned()
+            .collect();
+        if !items.is_empty() {
+            let _ = self.send(ToWorker::Priorities { items });
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     fn poll_upgrades(&mut self) -> Vec<(Vec<u8>, Vec<f64>)> {
@@ -580,5 +665,84 @@ mod tests {
         drop(worker_rx);
         let _ = lm.predict(&[0]);
         assert_eq!(lm.status_label(), "PPM");
+    }
+
+    #[test]
+    fn adaptive_lambda_scales_with_llm_uncertainty() {
+        let max_lambda = 0.05;
+        // All-zero LLM output falls back completely to PPM.
+        assert_eq!(adaptive_lambda(&vec![0.0; 30], max_lambda), 1.0);
+
+        // Deterministic (0-bit entropy) LLM gets the 10% floor (0.005).
+        let mut peaked = vec![0.0; 30];
+        peaked[0] = 1.0;
+        let lam_peaked = adaptive_lambda(&peaked, max_lambda);
+        assert!((lam_peaked - 0.005).abs() < 1e-12, "got {lam_peaked}");
+
+        // Moderate 2-way split (1 bit entropy) sits strictly between floor and ceiling.
+        let mut split = vec![0.0; 30];
+        split[0] = 0.5;
+        split[1] = 0.5;
+        let lam_split = adaptive_lambda(&split, max_lambda);
+        assert!(lam_split > lam_peaked && lam_split < max_lambda);
+
+        // High-entropy uniform distribution gets the full max_lambda ceiling.
+        let uniform = vec![1.0 / 30.0; 30];
+        let lam_uniform = adaptive_lambda(&uniform, max_lambda);
+        assert!((lam_uniform - max_lambda).abs() < 1e-12, "got {lam_uniform}");
+
+        // Explicit zero max_lambda stays zero when LLM is valid.
+        assert_eq!(adaptive_lambda(&uniform, 0.0), 0.0);
+    }
+
+    #[test]
+    fn blend_preserves_peaked_llm_confidence() {
+        let (mut lm, _rx, _tx) = test_lm();
+        let mut llm = vec![0.0; lm.n_sym];
+        llm[4] = 0.99; // 'e'
+        llm[0] = 0.01;
+        let blended = lm.blend(b"", &llm);
+        let sum: f64 = blended.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+        assert!(blended.iter().all(|&p| p > 0.0));
+        // With confidence-weighted smoothing, 'e' should retain >97% mass
+        // (old fixed 5% smoothing dragged it down to ~94%).
+        assert!(blended[4] > 0.97, "expected >0.97, got {}", blended[4]);
+    }
+
+    #[test]
+    fn parse_gpu_layers_handles_modes_and_numbers() {
+        assert_eq!(parse_gpu_layers(None), None);
+        assert_eq!(parse_gpu_layers(Some("")), None);
+        assert_eq!(parse_gpu_layers(Some("auto")), None);
+        assert_eq!(parse_gpu_layers(Some("cpu")), Some(0));
+        assert_eq!(parse_gpu_layers(Some("0")), Some(0));
+        assert_eq!(parse_gpu_layers(Some("off")), Some(0));
+        assert_eq!(parse_gpu_layers(Some("all")), Some(u32::MAX));
+        assert_eq!(parse_gpu_layers(Some("16")), Some(16));
+        assert_eq!(parse_gpu_layers(Some("not-a-number")), None);
+    }
+
+    #[test]
+    fn predict_with_priority_and_updates_reach_worker() {
+        let (mut lm, worker_rx, _worker_tx) = test_lm();
+        assert!(!lm.has_pending_work());
+        let _ = lm.predict_with_priority(b"ab", 1.75);
+        assert!(lm.has_pending_work());
+        match worker_rx.try_recv().unwrap() {
+            ToWorker::Predict { ctx, priority } => {
+                assert_eq!(ctx, b"ab");
+                assert!((priority - 1.75).abs() < 1e-6);
+            }
+            other => panic!("expected Predict, got {other:?}"),
+        }
+        // Only contexts actually pending are forwarded in priority refreshes.
+        lm.update_priorities(&[(b"ab".to_vec(), 0.9), (b"not-pending".to_vec(), 2.0)]);
+        match worker_rx.try_recv().unwrap() {
+            ToWorker::Priorities { items } => {
+                assert_eq!(items, vec![(b"ab".to_vec(), 0.9)]);
+            }
+            other => panic!("expected Priorities, got {other:?}"),
+        }
     }
 }

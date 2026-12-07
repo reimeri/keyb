@@ -3,11 +3,13 @@
   rustPlatform,
   pkg-config,
   cmake,
+  shaderc,
   llvmPackages,
   makeWrapper,
   makeFontsConf,
   wayland,
   libxkbcommon,
+  vulkan-headers,
   vulkan-loader,
   libGL,
   libx11,
@@ -52,12 +54,16 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     cmake
+    shaderc
     llvmPackages.clang
     rustPlatform.bindgenHook
     makeWrapper
   ];
 
-  buildInputs = runtimeLibs ++ [ fontconfig ];
+  buildInputs = runtimeLibs ++ [
+    fontconfig
+    vulkan-headers
+  ];
 
   env.LIBCLANG_PATH = "${lib.getLib llvmPackages.libclang}/lib";
 

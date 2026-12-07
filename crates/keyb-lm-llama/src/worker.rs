@@ -7,7 +7,8 @@
 //! branch stores its full next-token distribution so every intra-token
 //! request against it is answered without another forward pass.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,8 +30,10 @@ use crate::{
 #[derive(Debug)]
 pub enum ToWorker {
     /// The engine expanded a node with fallback sizing; compute the real
-    /// distribution for this context.
-    Predict { ctx: Vec<u8> },
+    /// distribution for this context, prioritized by projected screen area.
+    Predict { ctx: Vec<u8>, priority: f32 },
+    /// Live screen-area priority refresh for queued contexts as the user steers.
+    Priorities { items: Vec<(Vec<u8>, f32)> },
     /// Crosshair moved: the deepest expanded node under the view center.
     /// Drives prioritization and speculative expansion.
     Hint { ctx: Vec<u8> },
@@ -81,14 +84,22 @@ fn same_context_adopt_generation(
 }
 
 /// How much of the healed token mass may end exactly at the current prefix
-/// before we pay one extra forward pass to resolve its continuation (§6.2).
+/// before we pay an extra forward pass to resolve its continuation (§6.2).
 const EXACT_MASS_THRESHOLD: f64 = 0.05;
-/// Speculative fan-out (SPEC §6.6): top-k next symbols of the hinted context.
+/// Speculative fan-out per node (SPEC §6.6): top-k next symbols.
 const SPECULATE_K: usize = 4;
-/// How far past the crosshair the argmax chain is speculated while idle.
-const SPECULATE_DEPTH: usize = 6;
-/// Queue bound: beyond this the stalest requests are shed with an explicit
-/// "not serviced" reply (never silently — see `FromWorker::dist`).
+/// Maximum lookahead depth past the crosshair during best-first speculation.
+const SPECULATE_DEPTH: usize = 8;
+/// Minimum per-step probability required to enqueue a speculative child.
+const SPECULATE_MIN_PROB: f64 = 0.02;
+/// Maximum number of branches evaluated together in one multi-sequence decode.
+const MAX_BATCH_BRANCHES: usize = 4;
+/// Maximum zero-forward-pass (intra-token) speculative contexts resolved per loop.
+const MAX_CHEAP_SPECULATE: usize = 8;
+/// Cap on nodes visited during a single best-first speculation frontier scan.
+const MAX_SPECULATE_VISIT: usize = 64;
+/// Queue bound: beyond this the lowest-priority requests are shed with an
+/// explicit "not serviced" reply (never silently — see `FromWorker::dist`).
 const MAX_PENDING: usize = 256;
 /// LLM context window over committed symbols. The window start moves in
 /// `WINDOW_STEP` jumps so branch prefixes stay shareable between jumps.
@@ -358,17 +369,210 @@ impl<'m> Worker<'m> {
     }
 
     /// Free the least-recently-used branch (never the pinned preamble at the
-    /// empty key, never `keep`) and hand back its sequence id.
-    fn evict_lru(&mut self, keep: i32) -> Result<i32, String> {
+    /// empty key, never any seq in `keep`) and hand back its sequence id.
+    fn evict_lru_except(&mut self, keep: &[i32]) -> Result<i32, String> {
         let victim = self
             .branches
             .iter()
-            .filter(|(k, b)| !k.is_empty() && b.seq != keep)
+            .filter(|(k, b)| !k.is_empty() && !keep.contains(&b.seq))
             .min_by_key(|(_, b)| b.last_used)
             .map(|(k, _)| k.clone())
             .ok_or_else(|| "no evictable branch".to_string())?;
         let b = self.branches.remove(&victim).expect("victim exists");
         Ok(b.seq)
+    }
+
+    /// Free the least-recently-used branch (never the pinned preamble at the
+    /// empty key, never `keep`) and hand back its sequence id.
+    fn evict_lru(&mut self, keep: i32) -> Result<i32, String> {
+        self.evict_lru_except(&[keep])
+    }
+
+    /// Materialize up to `MAX_BATCH_BRANCHES` uncached token branches in a
+    /// single multi-sequence `llama_decode` pass so weights are loaded once
+    /// across sibling branches (speculation, batched pending requests, and
+    /// exact-token continuations). Falls back cleanly to single-branch
+    /// `ensure_branch` if the batch fails (e.g. tight KV capacity or a
+    /// recurrent architecture rejecting multi-seq batches).
+    fn ensure_branches_batch(&mut self, targets: &[Vec<LlamaToken>]) -> Result<(), String> {
+        let max_batch = MAX_BATCH_BRANCHES.min((self.max_branches / 2).max(1));
+        let mut unique: Vec<Vec<LlamaToken>> = Vec::new();
+        for toks in targets {
+            if toks.is_empty()
+                || self.branches.contains_key(toks.as_slice())
+                || unique.iter().any(|u| u == toks)
+            {
+                continue;
+            }
+            unique.push(toks.clone());
+            if unique.len() >= max_batch {
+                break;
+            }
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        if unique.len() == 1 {
+            let _ = self.ensure_branch(&unique[0])?;
+            return Ok(());
+        }
+
+        // Longest cached prefix for each target branch (all copy sources are
+        // already resident in `self.branches`, so branches in the batch are
+        // completely independent during decode).
+        let max_batch_tokens = (self.ctx.n_ubatch().min(self.ctx.n_batch()) as usize).max(1);
+        struct Plan {
+            tokens: Vec<LlamaToken>,
+            k: usize,
+            src_seq: i32,
+            seq: i32,
+            logit_idx: i32,
+        }
+        let mut plans: Vec<Plan> = Vec::with_capacity(unique.len());
+        let mut overflow: Vec<Vec<LlamaToken>> = Vec::new();
+        let mut total_tokens = 0usize;
+        for tokens in unique {
+            let mut k = tokens.len() - 1;
+            while k > 0 && !self.branches.contains_key(&tokens[..k]) {
+                k -= 1;
+            }
+            let tail_len = tokens.len() - k;
+            if total_tokens + tail_len <= max_batch_tokens {
+                let src_seq = self.branches[&tokens[..k]].seq;
+                total_tokens += tail_len;
+                plans.push(Plan {
+                    tokens,
+                    k,
+                    src_seq,
+                    seq: -1,
+                    logit_idx: -1,
+                });
+            } else {
+                overflow.push(tokens);
+            }
+        }
+        if plans.len() < 2 {
+            for p in plans {
+                let _ = self.ensure_branch(&p.tokens)?;
+            }
+            for tokens in overflow {
+                let _ = self.ensure_branch(&tokens)?;
+            }
+            return Ok(());
+        }
+
+        // Protect every copy source and every sequence allocated for this batch
+        // from LRU eviction while preparing the batch.
+        let mut protected: Vec<i32> = plans.iter().map(|p| p.src_seq).collect();
+        let mut allocated: Vec<i32> = Vec::with_capacity(plans.len());
+        let mut alloc_ok = true;
+        for plan in &mut plans {
+            let seq = match self.free_seqs.pop() {
+                Some(s) => Ok(s),
+                None => self.evict_lru_except(&protected),
+            };
+            match seq {
+                Ok(s) => {
+                    plan.seq = s;
+                    protected.push(s);
+                    allocated.push(s);
+                }
+                Err(_) => {
+                    alloc_ok = false;
+                    break;
+                }
+            }
+        }
+        if !alloc_ok {
+            for seq in allocated {
+                self.free_seqs.push(seq);
+            }
+            for p in plans {
+                let _ = self.ensure_branch(&p.tokens)?;
+            }
+            for tokens in overflow {
+                let _ = self.ensure_branch(&tokens)?;
+            }
+            return Ok(());
+        }
+
+        let mut batch = LlamaBatch::new(total_tokens, 1);
+        let mut prep_err = false;
+        for plan in &mut plans {
+            if self
+                .ctx
+                .clear_kv_cache_seq(Some(plan.seq as u32), None, None)
+                .is_err()
+                || self
+                    .ctx
+                    .copy_kv_cache_seq(
+                        plan.src_seq,
+                        plan.seq,
+                        Some(0),
+                        Some((self.n_preamble + plan.k as i32) as u32),
+                    )
+                    .is_err()
+            {
+                prep_err = true;
+                break;
+            }
+            let tail = &plan.tokens[plan.k..];
+            for (i, &tok) in tail.iter().enumerate() {
+                let is_last = i + 1 == tail.len();
+                if batch
+                    .add(
+                        tok,
+                        self.n_preamble + (plan.k + i) as i32,
+                        &[plan.seq],
+                        is_last,
+                    )
+                    .is_err()
+                {
+                    prep_err = true;
+                    break;
+                }
+                if is_last {
+                    plan.logit_idx = batch.n_tokens() - 1;
+                }
+            }
+            if prep_err {
+                break;
+            }
+        }
+
+        let decode_ok = !prep_err && self.ctx.decode(&mut batch).is_ok();
+        if decode_ok {
+            for plan in plans {
+                let probs: Arc<[f32]> = softmax(self.ctx.get_logits_ith(plan.logit_idx)).into();
+                self.tick += 1;
+                self.branches.insert(
+                    plan.tokens.into_boxed_slice(),
+                    Branch {
+                        seq: plan.seq,
+                        probs,
+                        last_used: self.tick,
+                    },
+                );
+            }
+            for tokens in overflow {
+                let _ = self.ensure_branch(&tokens)?;
+            }
+            Ok(())
+        } else {
+            // Release partially-populated sequences and retry sequentially so
+            // single-branch KV eviction retry and non-batchable models work.
+            for seq in allocated {
+                let _ = self.ctx.clear_kv_cache_seq(Some(seq as u32), None, None);
+                self.free_seqs.push(seq);
+            }
+            for p in plans {
+                let _ = self.ensure_branch(&p.tokens)?;
+            }
+            for tokens in overflow {
+                let _ = self.ensure_branch(&tokens)?;
+            }
+            Ok(())
+        }
     }
 
     /// Committed-symbol context → windowed text the model sees.
@@ -379,6 +583,18 @@ impl<'m> Worker<'m> {
             (syms.len() - WINDOW).div_ceil(WINDOW_STEP) * WINDOW_STEP
         };
         self.alphabet.decode(&syms[start..])
+    }
+
+    /// Healed token prefix required to evaluate `ctx` (empty = pinned preamble).
+    fn healed_prefix_tokens(&self, ctx: &[u8]) -> Vec<LlamaToken> {
+        let text = self.window_text(ctx);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let tokens = tokenize(self.model, &text);
+        let token_ids: Vec<u32> = tokens.iter().map(|t| t.0 as u32).collect();
+        let (split, _) = self.vocab.healing_suffix(&token_ids);
+        tokens[..split].to_vec()
     }
 
     /// P(next char | ctx) from the LLM alone (SPEC §6.2): roll back to the
@@ -401,13 +617,26 @@ impl<'m> Worker<'m> {
         let (mut mass, exact) = self.vocab.char_masses(&probs_a, &s);
         let cont: f64 = mass.iter().sum();
         if exact > EXACT_MASS_THRESHOLD * (exact + cont) && !tokens.is_empty() {
-            for exact_id in self.vocab.exact_tokens(&s) {
-                let token_mass = probs_a[exact_id as usize] as f64;
-                if token_mass == 0.0 {
-                    continue;
-                }
-                let mut exact_branch = prefix_toks.to_vec();
-                exact_branch.push(LlamaToken(exact_id as i32));
+            let exact_branches: Vec<(f64, Vec<LlamaToken>)> = self
+                .vocab
+                .exact_tokens(&s)
+                .into_iter()
+                .filter_map(|exact_id| {
+                    let token_mass = probs_a[exact_id as usize] as f64;
+                    if token_mass == 0.0 {
+                        return None;
+                    }
+                    let mut exact_branch = prefix_toks.to_vec();
+                    exact_branch.push(LlamaToken(exact_id as i32));
+                    Some((token_mass, exact_branch))
+                })
+                .collect();
+            if exact_branches.len() > 1 {
+                let to_batch: Vec<Vec<LlamaToken>> =
+                    exact_branches.iter().map(|(_, b)| b.clone()).collect();
+                let _ = self.ensure_branches_batch(&to_batch);
+            }
+            for (token_mass, exact_branch) in exact_branches {
                 let probs_b = self.ensure_branch2(&exact_branch)?;
                 let (root, _) = self.vocab.char_masses(&probs_b, &[]);
                 let root_sum: f64 = root.iter().sum();
@@ -445,6 +674,218 @@ impl<'m> Worker<'m> {
         }
         self.ensure_branch(tokens)
     }
+
+    /// Best-first batched speculation from `hint` (SPEC §6.6).
+    ///
+    /// Explores the highest-cumulative-probability uncomputed frontier up to
+    /// `SPECULATE_DEPTH` (not only a single argmax chain):
+    /// 1. Any frontier contexts whose healed token prefix is already cached in
+    ///    `self.branches` are marginalized immediately (zero forward passes).
+    /// 2. Otherwise, up to `MAX_BATCH_BRANCHES` distinct uncached branches are
+    ///    decoded together in one multi-sequence forward pass.
+    ///
+    /// Returns `Ok(true)` if any speculative work ran, `Ok(false)` when the
+    /// frontier is saturated, or `Err(())` if the UI channel disconnected.
+    fn speculate_step(
+        &mut self,
+        hint: &[u8],
+        tx: &Sender<FromWorker>,
+    ) -> Result<bool, ()> {
+        if !self.computed.contains_key(hint) {
+            return Ok(false);
+        }
+        #[derive(Clone)]
+        struct SpecItem {
+            prob: f64,
+            depth: usize,
+            ctx: Vec<u8>,
+        }
+        impl PartialEq for SpecItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.prob.to_bits() == other.prob.to_bits()
+                    && self.depth == other.depth
+                    && self.ctx == other.ctx
+            }
+        }
+        impl Eq for SpecItem {}
+        impl PartialOrd for SpecItem {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for SpecItem {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.prob
+                    .total_cmp(&other.prob)
+                    .then_with(|| other.depth.cmp(&self.depth))
+            }
+        }
+
+        let mut heap = BinaryHeap::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        seen.insert(hint.to_vec());
+        heap.push(SpecItem {
+            prob: 1.0,
+            depth: 0,
+            ctx: hint.to_vec(),
+        });
+
+        let mut cheap: Vec<Vec<u8>> = Vec::new();
+        let mut uncached: Vec<(Vec<u8>, Vec<LlamaToken>)> = Vec::new();
+        let mut visited = 0usize;
+
+        while let Some(item) = heap.pop() {
+            visited += 1;
+            if visited > MAX_SPECULATE_VISIT {
+                break;
+            }
+            if let Some(dist) = self.computed.get(&item.ctx) {
+                if item.depth >= SPECULATE_DEPTH {
+                    continue;
+                }
+                let mut order: Vec<usize> = (0..dist.len()).collect();
+                order.sort_by(|&a, &b| dist[b].total_cmp(&dist[a]));
+                for &sym in order.iter().take(SPECULATE_K) {
+                    let step_p = dist[sym];
+                    if step_p < SPECULATE_MIN_PROB {
+                        break;
+                    }
+                    let mut child = item.ctx.clone();
+                    child.push(sym as u8);
+                    if seen.insert(child.clone()) {
+                        heap.push(SpecItem {
+                            prob: item.prob * step_p,
+                            depth: item.depth + 1,
+                            ctx: child,
+                        });
+                    }
+                }
+            } else {
+                let prefix = self.healed_prefix_tokens(&item.ctx);
+                if prefix.is_empty() || self.branches.contains_key(prefix.as_slice()) {
+                    cheap.push(item.ctx);
+                    if cheap.len() >= MAX_CHEAP_SPECULATE {
+                        break;
+                    }
+                } else {
+                    uncached.push((item.ctx, prefix));
+                    if uncached.len() >= MAX_BATCH_BRANCHES {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !cheap.is_empty() {
+            for ctx in cheap {
+                match self.compute(&ctx) {
+                    Ok(d) => {
+                        if tx
+                            .send(FromWorker {
+                                ctx,
+                                gen: self.gen,
+                                dist: Some(d),
+                            })
+                            .is_err()
+                        {
+                            return Err(());
+                        }
+                    }
+                    Err(e) => eprintln!("keyb-lm-llama: speculate: {e}"),
+                }
+            }
+            return Ok(true);
+        }
+
+        if !uncached.is_empty() {
+            let branches: Vec<Vec<LlamaToken>> = uncached.iter().map(|(_, p)| p.clone()).collect();
+            if let Err(e) = self.ensure_branches_batch(&branches) {
+                eprintln!("keyb-lm-llama: speculate batch: {e}");
+                return Ok(false);
+            }
+            for (ctx, _) in uncached {
+                match self.compute(&ctx) {
+                    Ok(d) => {
+                        if tx
+                            .send(FromWorker {
+                                ctx,
+                                gen: self.gen,
+                                dist: Some(d),
+                            })
+                            .is_err()
+                        {
+                            return Err(());
+                        }
+                    }
+                    Err(e) => eprintln!("keyb-lm-llama: speculate: {e}"),
+                }
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+}
+
+/// Queued demand prediction request, ranked by projected screen area and
+/// proximity to the crosshair hint (SPEC §6.4).
+#[derive(Clone, Debug)]
+struct PendingReq {
+    ctx: Vec<u8>,
+    priority: f32,
+    seq: u64,
+}
+
+/// Priority score for selecting the next queued request: screen area +
+/// crosshair-path boost, with arrival sequence as tie-breaker.
+fn pending_score(req: &PendingReq, hint: &[u8]) -> (f32, u64) {
+    let hint_boost = if req.ctx == hint || hint.starts_with(&req.ctx) {
+        10.0
+    } else if req.ctx.starts_with(hint) {
+        let extra = (req.ctx.len() - hint.len()) as f32;
+        4.0 / (1.0 + 0.5 * extra)
+    } else {
+        0.0
+    };
+    let area = if req.priority.is_finite() {
+        req.priority.max(0.0)
+    } else {
+        0.0
+    };
+    (hint_boost + area, req.seq)
+}
+
+fn pick_best_pending_batch(pending: &mut Vec<PendingReq>, hint: &[u8], max: usize) -> Vec<Vec<u8>> {
+    let n = pending.len().min(max);
+    let mut picked = Vec::with_capacity(n);
+    for _ in 0..n {
+        let best_idx = pending
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let (sa, qa) = pending_score(a, hint);
+                let (sb, qb) = pending_score(b, hint);
+                sa.total_cmp(&sb).then_with(|| qa.cmp(&qb))
+            })
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best_idx {
+            picked.push(pending.swap_remove(idx).ctx);
+        }
+    }
+    picked
+}
+
+fn shed_lowest_priority_pending(pending: &mut Vec<PendingReq>, hint: &[u8]) -> Option<Vec<u8>> {
+    let worst_idx = pending
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let (sa, qa) = pending_score(a, hint);
+            let (sb, qb) = pending_score(b, hint);
+            sa.total_cmp(&sb).then_with(|| qa.cmp(&qb))
+        })
+        .map(|(idx, _)| idx)?;
+    Some(pending.swap_remove(worst_idx).ctx)
 }
 
 /// Tokenize plain text without inserting BOS/EOS or interpreting control-token
@@ -478,27 +919,14 @@ fn inference_backend() -> Result<&'static LlamaBackend, String> {
         .map_err(Clone::clone)
 }
 
-pub fn run(
-    cfg: LlamaConfig,
-    alphabet: Alphabet,
-    rx: Receiver<ToWorker>,
-    tx: Sender<FromWorker>,
-    ready: Sender<Result<(), String>>,
-) {
-    let setup = || -> Result<(&'static LlamaBackend, LlamaModel), String> {
-        let backend = inference_backend()?;
-        let params = LlamaModelParams::default();
-        let model = LlamaModel::load_from_file(backend, &cfg.model_path, &params)
-            .map_err(|e| format!("load {}: {e}", cfg.model_path.display()))?;
-        Ok((backend, model))
-    };
-    let (backend, model) = match setup() {
-        Ok(x) => x,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
+fn load_model_and_context(
+    backend: &LlamaBackend,
+    cfg: &LlamaConfig,
+    n_gpu_layers: u32,
+) -> Result<(LlamaModel, LlamaContextParams), String> {
+    let params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
+    let model = LlamaModel::load_from_file(backend, &cfg.model_path, &params)
+        .map_err(|e| format!("load {}: {e}", cfg.model_path.display()))?;
     let n_seq_max = cfg.max_branches as u32 + 8;
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(std::num::NonZeroU32::new(cfg.n_ctx))
@@ -507,13 +935,19 @@ pub fn run(
         .with_n_threads(cfg.n_threads)
         .with_n_threads_batch(cfg.n_threads)
         .with_no_perf(true);
-    let ctx = match model.new_context(backend, ctx_params) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready.send(Err(format!("context: {e}")));
-            return;
-        }
-    };
+    Ok((model, ctx_params))
+}
+
+fn init_worker<'m>(
+    model: &'m LlamaModel,
+    backend: &'static LlamaBackend,
+    ctx_params: LlamaContextParams,
+    cfg: &LlamaConfig,
+    alphabet: &Alphabet,
+) -> Result<Worker<'m>, String> {
+    let ctx = model
+        .new_context(backend, ctx_params)
+        .map_err(|e| format!("context: {e}"))?;
 
     let n_vocab = model.n_vocab() as u32;
     let vocab = VocabIndex::new(
@@ -522,7 +956,7 @@ pub fn run(
                 .vocab()
                 .token_to_piece(LlamaToken(t as i32), false, None)
         }),
-        &alphabet,
+        alphabet,
     );
 
     let max_symbol_bytes = (0..alphabet.len())
@@ -530,7 +964,7 @@ pub fn run(
         .max()
         .unwrap_or(1);
     let budget = prompt_token_budget(ctx.n_ctx(), max_symbol_bytes);
-    let tokenize_prompt = |text: &str| Ok(tokenize(&model, text));
+    let tokenize_prompt = |text: &str| Ok(tokenize(model, text));
     let system_prompt_tokens = match validated_prompt_tokens(
         &cfg.system_prompt,
         budget,
@@ -542,18 +976,17 @@ pub fn run(
             match validated_prompt_tokens(DEFAULT_SYSTEM_PROMPT, budget, tokenize_prompt) {
                 Ok(tokens) => tokens,
                 Err(error) => {
-                    let _ = ready.send(Err(format!("default prompt cannot fit context: {error}")));
-                    return;
+                    return Err(format!("default prompt cannot fit context: {error}"));
                 }
             }
         }
     };
 
     let mut w = Worker {
-        model: &model,
+        model,
         ctx,
         vocab,
-        alphabet,
+        alphabet: alphabet.clone(),
         n_preamble: 0,
         system_prompt_tokens,
         context_text: None,
@@ -564,25 +997,30 @@ pub fn run(
         tick: 0,
         computed: HashMap::new(),
     };
-
     // Warm the pinned prefix branch (seq 0) so the first prediction is one
     // prefix-copy + short decode away. No context block exists at startup.
-    if let Err(e) = w.rebuild_prefix() {
-        let _ = ready.send(Err(e));
-        return;
-    }
-    let _ = ready.send(Ok(()));
+    w.rebuild_prefix()?;
+    Ok(w)
+}
 
-    // Request state: newest-first, hint-adjacent boosted, cancellable.
-    let mut pending: Vec<Vec<u8>> = Vec::new();
+fn serve_loop(
+    mut w: Worker<'_>,
+    rx: Receiver<ToWorker>,
+    tx: Sender<FromWorker>,
+) {
+    // Request state: prioritized by screen area + hint proximity, cancellable.
+    let mut pending: Vec<PendingReq> = Vec::new();
     let mut hint: Vec<u8> = Vec::new();
+    let mut arrival_seq: u64 = 0;
+    let mut spec_idle = false;
 
     'main: loop {
         // Drain control traffic before every unit of work so cancellation and
         // re-prioritization act between forward passes, not behind them.
+        // Only block in recv_timeout when both pending work AND speculation
+        // are idle (avoids adding 5 ms dead pauses between speculative batches).
         loop {
-            let msg = if pending.is_empty() {
-                // Idle apart from speculation; poll gently.
+            let msg = if pending.is_empty() && spec_idle {
                 match rx.recv_timeout(Duration::from_millis(5)) {
                     Ok(m) => Some(m),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
@@ -596,14 +1034,25 @@ pub fn run(
                 }
             };
             match msg {
-                Some(ToWorker::Predict { ctx }) => {
-                    if !pending.contains(&ctx) {
-                        pending.push(ctx);
+                Some(ToWorker::Predict { ctx, priority }) => {
+                    spec_idle = false;
+                    arrival_seq += 1;
+                    if let Some(existing) = pending.iter_mut().find(|r| r.ctx == ctx) {
+                        existing.priority = existing.priority.max(priority);
+                        existing.seq = arrival_seq;
+                    } else {
+                        pending.push(PendingReq {
+                            ctx,
+                            priority,
+                            seq: arrival_seq,
+                        });
                     }
-                    // Shed the stalest work rather than growing without
+                    // Shed the lowest-priority work rather than growing without
                     // bound; the reply lets the adapter re-request later.
                     while pending.len() > MAX_PENDING {
-                        let old = pending.remove(0);
+                        let Some(old) = shed_lowest_priority_pending(&mut pending, &hint) else {
+                            break;
+                        };
                         if tx
                             .send(FromWorker {
                                 ctx: old,
@@ -616,8 +1065,20 @@ pub fn run(
                         }
                     }
                 }
-                Some(ToWorker::Hint { ctx }) => hint = ctx,
-                Some(ToWorker::Cancel { ctx }) => pending.retain(|c| c != &ctx),
+                Some(ToWorker::Priorities { items }) => {
+                    for (ctx, priority) in items {
+                        if let Some(existing) = pending.iter_mut().find(|r| r.ctx == ctx) {
+                            existing.priority = priority;
+                        }
+                    }
+                }
+                Some(ToWorker::Hint { ctx }) => {
+                    if hint != ctx {
+                        hint = ctx;
+                        spec_idle = false;
+                    }
+                }
+                Some(ToWorker::Cancel { ctx }) => pending.retain(|r| r.ctx != ctx),
                 Some(ToWorker::SetContext { text, gen }) => {
                     let text = text
                         .map(|t| t.replace('\0', ""))
@@ -626,6 +1087,7 @@ pub fn run(
                         continue;
                     }
                     w.context_text = text;
+                    spec_idle = false;
                     // Queued requests belong to the old generation: answer
                     // each "not serviced" stamped with it (preserving
                     // exactly-once) so the adapter drops the replies without
@@ -633,7 +1095,7 @@ pub fn run(
                     for old in pending.drain(..) {
                         if tx
                             .send(FromWorker {
-                                ctx: old,
+                                ctx: old.ctx,
                                 gen: w.gen,
                                 dist: None,
                             })
@@ -663,75 +1125,119 @@ pub fn run(
             }
         }
 
-        // Pick: newest request on/near the hinted path, else newest.
-        let pick = pending
-            .iter()
-            .rposition(|c| c.starts_with(&hint) || hint.starts_with(c))
-            .or(if pending.is_empty() {
-                None
-            } else {
-                Some(pending.len() - 1)
-            });
-        if let Some(i) = pick {
-            let ctx = pending.remove(i);
-            let reply = match w.compute(&ctx) {
-                Ok(dist) => FromWorker {
-                    ctx,
-                    gen: w.gen,
-                    dist: Some(dist),
-                },
-                Err(e) => {
-                    eprintln!("keyb-lm-llama: {e}");
-                    FromWorker {
+        // Service highest-priority pending requests (screen area + crosshair
+        // hint). Pre-materialize uncached branches in a single batched forward
+        // pass when multiple requests are queued.
+        if !pending.is_empty() {
+            spec_idle = false;
+            let batch_ctxs = pick_best_pending_batch(&mut pending, &hint, MAX_BATCH_BRANCHES);
+            if batch_ctxs.len() > 1 {
+                let prefixes: Vec<Vec<LlamaToken>> = batch_ctxs
+                    .iter()
+                    .filter(|ctx| !w.computed.contains_key(ctx.as_slice()))
+                    .map(|ctx| w.healed_prefix_tokens(ctx))
+                    .collect();
+                let _ = w.ensure_branches_batch(&prefixes);
+            }
+            for ctx in batch_ctxs {
+                let reply = match w.compute(&ctx) {
+                    Ok(dist) => FromWorker {
                         ctx,
                         gen: w.gen,
-                        dist: None,
+                        dist: Some(dist),
+                    },
+                    Err(e) => {
+                        eprintln!("keyb-lm-llama: {e}");
+                        FromWorker {
+                            ctx,
+                            gen: w.gen,
+                            dist: None,
+                        }
                     }
+                };
+                if tx.send(reply).is_err() {
+                    break 'main;
                 }
-            };
-            if tx.send(reply).is_err() {
-                break 'main;
             }
             continue;
         }
 
-        // Idle: speculate ahead of the crosshair (SPEC §6.6). Breadth-first
-        // near the hint (top-k next symbols), then deepen along the argmax
-        // chain — one forward pass per loop so real requests preempt.
-        let mut cur = hint.clone();
-        'speculate: for _ in 0..SPECULATE_DEPTH {
-            let Some(dist) = w.computed.get(&cur).cloned() else {
-                break;
-            };
-            let mut order: Vec<usize> = (0..dist.len()).collect();
-            order.sort_by(|&a, &b| dist[b].total_cmp(&dist[a]));
-            for &sym in order.iter().take(SPECULATE_K) {
-                let mut child = cur.clone();
-                child.push(sym as u8);
-                if w.computed.contains_key(&child) {
-                    continue;
-                }
-                match w.compute(&child) {
-                    Ok(d) => {
-                        if tx
-                            .send(FromWorker {
-                                ctx: child,
-                                gen: w.gen,
-                                dist: Some(d),
-                            })
-                            .is_err()
-                        {
-                            break 'main;
-                        }
-                    }
-                    // Unsolicited work: no reply owed on failure.
-                    Err(e) => eprintln!("keyb-lm-llama: speculate: {e}"),
-                }
-                break 'speculate; // one unit of work, then re-check traffic
-            }
-            cur.push(order[0] as u8);
+        // Idle: best-first batched speculation ahead of the crosshair (SPEC §6.6).
+        match w.speculate_step(&hint, &tx) {
+            Ok(did_work) => spec_idle = !did_work,
+            Err(()) => break 'main,
         }
     }
+}
+
+pub fn run(
+    cfg: LlamaConfig,
+    alphabet: Alphabet,
+    rx: Receiver<ToWorker>,
+    tx: Sender<FromWorker>,
+    ready: Sender<Result<(), String>>,
+) {
+    let backend = match inference_backend() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let requested_gpu_layers = match cfg.n_gpu_layers {
+        Some(n) => n,
+        None if backend.supports_gpu_offload() => u32::MAX,
+        None => 0,
+    };
+
+    // Attempt GPU offload first when requested/supported; fall back cleanly to
+    // CPU if model load, context creation, or initial warmup decode fails.
+    if requested_gpu_layers > 0 {
+        match load_model_and_context(backend, &cfg, requested_gpu_layers) {
+            Ok((model, ctx_params)) => {
+                match init_worker(&model, backend, ctx_params, &cfg, &alphabet) {
+                    Ok(w) => {
+                        eprintln!(
+                            "keyb-lm-llama: GPU offload active ({})",
+                            if requested_gpu_layers == u32::MAX {
+                                "all layers".to_string()
+                            } else {
+                                format!("{requested_gpu_layers} layers")
+                            }
+                        );
+                        let _ = ready.send(Ok(()));
+                        serve_loop(w, rx, tx);
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "keyb-lm-llama: GPU offload failed ({e}) — falling back to CPU"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("keyb-lm-llama: GPU offload failed ({e}) — falling back to CPU");
+            }
+        }
+    }
+
+    let (model, ctx_params) = match load_model_and_context(backend, &cfg, 0) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let w = match init_worker(&model, backend, ctx_params, &cfg, &alphabet) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    serve_loop(w, rx, tx);
 }
 
 #[cfg(test)]
@@ -912,5 +1418,42 @@ mod tests {
         let mut gen = 0;
         assert!(same_context_adopt_generation(&None, &mut gen, &None, 2));
         assert_eq!(gen, 2);
+    }
+
+    #[test]
+    fn pending_queue_prioritizes_screen_area_and_hint_and_sheds_smallest() {
+        let mut pending = vec![
+            PendingReq {
+                ctx: b"small".to_vec(),
+                priority: 0.05,
+                seq: 1,
+            },
+            PendingReq {
+                ctx: b"large".to_vec(),
+                priority: 1.50,
+                seq: 2,
+            },
+            PendingReq {
+                ctx: b"the".to_vec(),
+                priority: 0.40,
+                seq: 3,
+            },
+            PendingReq {
+                ctx: b"the ".to_vec(),
+                priority: 0.80,
+                seq: 4,
+            },
+        ];
+        // Hint is "the": exact hint comes first, then hint extension "the ",
+        // then largest off-path box "large", while "small" is lowest priority.
+        let shed = shed_lowest_priority_pending(&mut pending, b"the").unwrap();
+        assert_eq!(shed, b"small");
+
+        let batch = pick_best_pending_batch(&mut pending, b"the", 3);
+        assert_eq!(
+            batch,
+            vec![b"the".to_vec(), b"the ".to_vec(), b"large".to_vec()]
+        );
+        assert!(pending.is_empty());
     }
 }

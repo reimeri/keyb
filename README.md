@@ -160,6 +160,7 @@ keyb. No settings window or live reload is required or provided.
 | Variable | Effect |
 |---|---|
 | `KEYB_MODEL` | Path to a GGUF model instead of the managed default (disables auto-download). |
+| `KEYB_GPU_LAYERS` | GPU layer offload for llama.cpp (`auto` default, `all`, `0`/`cpu`, or an integer layer count). |
 | `KEYB_NO_MODEL_DOWNLOAD` | Skip the default-model download; use PPM if the file is absent. |
 | `KEYB_NO_PERSONALIZE` | Disable user-vocabulary learning. |
 | `KEYB_ADAPTIVE` | Enable Dasher-style adaptive speed control (off by default). |

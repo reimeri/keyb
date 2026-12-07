@@ -322,26 +322,71 @@ impl Alphabet {
         }
     }
 
+    /// Context-aware minimum share for a group box (SPEC §5.4).
+    ///
+    /// Keeps the full `group_prior` at word/sentence boundaries and in contexts
+    /// where the group naturally continues (e.g. capitals after an uppercase
+    /// acronym letter, digits/symbols after a digit), while shrinking the floor
+    /// mid-lowercase-word so the three groups don't siphon ~6% mass away from
+    /// every prose character. When the LM actually predicts higher mass for the
+    /// group, `mass.max(floor)` uses the LM's probability directly.
+    fn group_prior_for(&self, color: GroupColor, prev_char: Option<char>) -> f64 {
+        let factor = match prev_char {
+            // Start of text, whitespace, or punctuation/symbols: full prior.
+            None => 1.0,
+            Some(c) if c.is_ascii_lowercase() || c == '\'' => match color {
+                GroupColor::Capitals => 0.2,
+                GroupColor::Digits => 0.2,
+                GroupColor::Symbols => 0.4,
+            },
+            Some(c) if c.is_ascii_uppercase() => match color {
+                GroupColor::Capitals => 1.0,
+                GroupColor::Digits => 0.4,
+                GroupColor::Symbols => 0.4,
+            },
+            Some(c) if c.is_ascii_digit() => match color {
+                GroupColor::Digits => 1.0,
+                GroupColor::Symbols => 1.0,
+                GroupColor::Capitals => 0.3,
+            },
+            Some(_) => 1.0,
+        };
+        self.group_prior * factor
+    }
+
     /// Per-item aggregate weight for partitioning: a leaf's own probability, a
-    /// group's summed member probability (floored at `group_prior` so the
-    /// special boxes stay steerable). `dist` is P(leaf) over all leaves; the
-    /// caller renormalizes by the returned sum.
-    pub(crate) fn item_weights(&self, lid: u32, dist: &[f64]) -> Vec<f64> {
+    /// group's summed member probability (floored at a context-aware group
+    /// prior so special boxes stay steerable without taxing mid-word prose).
+    /// `dist` is P(leaf) over all leaves; the caller renormalizes by the
+    /// returned sum.
+    pub(crate) fn item_weights_for_context(
+        &self,
+        lid: u32,
+        dist: &[f64],
+        prev_char: Option<char>,
+    ) -> Vec<f64> {
         self.layout.nodes[lid as usize]
             .items
             .iter()
             .map(|item| match *item {
                 Item::Leaf(s) => dist[s as usize],
                 Item::Group(g) => {
-                    let mass: f64 = self.layout.nodes[g as usize]
-                        .leaves
-                        .iter()
-                        .map(|&l| dist[l as usize])
-                        .sum();
-                    mass.max(self.group_prior)
+                    let node = &self.layout.nodes[g as usize];
+                    let mass: f64 = node.leaves.iter().map(|&l| dist[l as usize]).sum();
+                    let floor = node
+                        .color
+                        .map_or(self.group_prior, |c| self.group_prior_for(c, prev_char));
+                    mass.max(floor)
                 }
             })
             .collect()
+    }
+
+    /// Context-free wrapper around [`item_weights_for_context`] (start-of-text
+    /// priors).
+    #[cfg(test)]
+    pub(crate) fn item_weights(&self, lid: u32, dist: &[f64]) -> Vec<f64> {
+        self.item_weights_for_context(lid, dist, None)
     }
 
     /// Within layout node `lid`, the item leading toward leaf `c`, and whether
@@ -451,5 +496,55 @@ mod tests {
         );
         let s = a.index_of('7').unwrap();
         assert_eq!(a.item_leading_to(0, s), b.item_leading_to(0, s));
+    }
+
+    #[test]
+    fn context_aware_group_priors_shrink_mid_word_and_preserve_boundaries() {
+        let a = Alphabet::english_full();
+        let root = a.root_layout();
+        // Lowercase-peaked distribution where every group has near-zero mass.
+        let mut dist = vec![1e-6; a.len()];
+        dist[a.index_of('e').unwrap() as usize] = 1.0;
+
+        let group_idx = |color: GroupColor| {
+            a.items(root)
+                .iter()
+                .position(|i| matches!(i, Item::Group(g) if a.group_color(*g) == color))
+                .unwrap()
+        };
+        let cap_i = group_idx(GroupColor::Capitals);
+        let dig_i = group_idx(GroupColor::Digits);
+        let sym_i = group_idx(GroupColor::Symbols);
+
+        let at_start = a.item_weights_for_context(root, &dist, None);
+        let after_space = a.item_weights_for_context(root, &dist, Some(' '));
+        let mid_word = a.item_weights_for_context(root, &dist, Some('t'));
+        let after_upper = a.item_weights_for_context(root, &dist, Some('A'));
+        let after_digit = a.item_weights_for_context(root, &dist, Some('5'));
+
+        // Start of text and after space keep full 2% floor for all groups.
+        assert!((at_start[cap_i] - 0.02).abs() < 1e-12);
+        assert!((after_space[cap_i] - 0.02).abs() < 1e-12);
+        assert!((after_space[dig_i] - 0.02).abs() < 1e-12);
+
+        // Mid-word lowercase sharply reduces the group tax while staying > 0.
+        assert!(mid_word[cap_i] > 0.0 && mid_word[cap_i] < at_start[cap_i] * 0.5);
+        assert!(mid_word[dig_i] > 0.0 && mid_word[dig_i] < at_start[dig_i] * 0.5);
+        assert!(mid_word[sym_i] > mid_word[cap_i] && mid_word[sym_i] < at_start[sym_i]);
+
+        // Acronyms keep full capitals floor; numbers keep full digits + symbols floor.
+        assert!((after_upper[cap_i] - 0.02).abs() < 1e-12);
+        assert!((after_digit[dig_i] - 0.02).abs() < 1e-12);
+        assert!((after_digit[sym_i] - 0.02).abs() < 1e-12);
+
+        // Model mass above the reduced floor still wins unmodified.
+        dist[a.index_of('P').unwrap() as usize] = 0.25;
+        let camel = a.item_weights_for_context(root, &dist, Some('i'));
+        assert!(camel[cap_i] >= 0.25);
+
+        // Disabling group_prior disables all floors regardless of context.
+        let zero = Alphabet::english_full().with_group_prior(0.0);
+        let w_zero = zero.item_weights_for_context(root, &vec![0.0; zero.len()], Some(' '));
+        assert_eq!(w_zero[cap_i], 0.0);
     }
 }

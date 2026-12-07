@@ -201,6 +201,18 @@ impl LanguageModel for AsyncProvisionedLm {
         self.active.predict(context)
     }
 
+    fn predict_with_priority(&mut self, context: &[u8], priority: f32) -> Vec<f64> {
+        self.active.predict_with_priority(context, priority)
+    }
+
+    fn update_priorities(&mut self, priorities: &[(Vec<u8>, f32)]) {
+        self.active.update_priorities(priorities);
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.active.has_pending_work()
+    }
+
     fn learn(&mut self, context: &[u8], sym: u8) {
         if self.rx.is_some() {
             self.learn_history.push((context.to_vec(), sym));

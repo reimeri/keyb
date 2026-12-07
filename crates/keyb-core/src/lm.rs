@@ -22,6 +22,25 @@ pub trait LanguageModel: Send {
     /// every entry > 0, summing to ~1.
     fn predict(&mut self, context: &[u8]) -> Vec<f64>;
 
+    /// Like [`predict`](Self::predict), attaching a screen-area priority score
+    /// (higher = visually larger / closer to the crosshair) so async backends
+    /// prioritize prominent boxes (SPEC §6.4). Synchronous models ignore it.
+    fn predict_with_priority(&mut self, context: &[u8], _priority: f32) -> Vec<f64> {
+        self.predict(context)
+    }
+
+    /// Refresh priorities for visible boxes awaiting async upgrades, as
+    /// `(context, priority)` pairs. Async backends re-rank queued requests as
+    /// the user steers.
+    fn update_priorities(&mut self, _priorities: &[(Vec<u8>, f32)]) {}
+
+    /// Whether this backend currently has async predictions in flight. Used by
+    /// the engine to skip collecting per-frame screen-area priorities when
+    /// everything visible is already cached or synchronous.
+    fn has_pending_work(&self) -> bool {
+        false
+    }
+
     /// Observe that `sym` followed `context` in committed text.
     fn learn(&mut self, _context: &[u8], _sym: u8) {}
 
@@ -103,6 +122,18 @@ pub trait LanguageModel: Send {
 impl<L: LanguageModel + ?Sized> LanguageModel for Box<L> {
     fn predict(&mut self, context: &[u8]) -> Vec<f64> {
         (**self).predict(context)
+    }
+
+    fn predict_with_priority(&mut self, context: &[u8], priority: f32) -> Vec<f64> {
+        (**self).predict_with_priority(context, priority)
+    }
+
+    fn update_priorities(&mut self, priorities: &[(Vec<u8>, f32)]) {
+        (**self).update_priorities(priorities);
+    }
+
+    fn has_pending_work(&self) -> bool {
+        (**self).has_pending_work()
     }
 
     fn learn(&mut self, context: &[u8], sym: u8) {

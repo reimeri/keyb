@@ -629,6 +629,19 @@ impl LanguageModel for Personalized {
         self.personalize(context, base, now_secs())
     }
 
+    fn predict_with_priority(&mut self, context: &[u8], priority: f32) -> Vec<f64> {
+        let base = self.inner.predict_with_priority(context, priority);
+        self.personalize(context, base, now_secs())
+    }
+
+    fn update_priorities(&mut self, priorities: &[(Vec<u8>, f32)]) {
+        self.inner.update_priorities(priorities);
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.inner.has_pending_work()
+    }
+
     fn learn(&mut self, context: &[u8], sym: u8) {
         self.inner.learn(context, sym);
     }

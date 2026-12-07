@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["vulkan"]
+vulkan = ["llama-cpp-2/vulkan"]
+cuda = ["llama-cpp-2/cuda"]
+rocm = ["llama-cpp-2/rocm"]
+
 [dependencies]
 keyb-core = { path = "../keyb-core" }
 keyb-lm-ppm = { path = "../keyb-lm-ppm" }

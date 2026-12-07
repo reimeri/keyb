@@ -380,6 +380,20 @@ impl Engine {
         self.refresh_visible_predictions();
     }
 
+    /// Screen-area priority for a box `[lo, hi]`: visible fraction of viewport
+    /// height boosted up to 2× when the box sits on or near the crosshair.
+    fn node_priority(&self, lo: f64, hi: f64) -> f32 {
+        let w = (self.view_hi - self.view_lo).max(f64::MIN_POSITIVE);
+        let overlap = (hi.min(self.view_hi) - lo.max(self.view_lo)).max(0.0) / w;
+        let center = 0.5 * (self.view_lo + self.view_hi);
+        let dist = if lo <= center && center <= hi {
+            0.0
+        } else {
+            (center - lo).abs().min((center - hi).abs()) / w
+        };
+        (overlap * (1.0 + 1.0 / (1.0 + 4.0 * dist))) as f32
+    }
+
     /// Re-request distributions for the expanded nodes on screen after the
     /// LM's conditioning changed (SPEC §6.8). The synchronous answers are
     /// discarded; what matters is that an async backend recomputes each
@@ -387,8 +401,7 @@ impl Engine {
     /// `apply_upgrades`. Synchronous models answer from unchanged state, so
     /// nothing happens visually.
     fn refresh_visible_predictions(&mut self) {
-        let w = (self.view_hi - self.view_lo).max(f64::MIN_POSITIVE);
-        let mut ctxs: Vec<(f64, Vec<u8>)> = Vec::new();
+        let mut ctxs: Vec<(f32, Vec<u8>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![ROOT];
         while let Some(i) = stack.pop() {
@@ -405,16 +418,17 @@ impl Engine {
             // the dedup set collapses those to a single request.
             let ctx = self.context_of(i);
             if seen.insert(ctx.clone()) {
-                ctxs.push(((n.hi - n.lo) / w, ctx));
+                ctxs.push((self.node_priority(n.lo, n.hi), ctx));
             }
             stack.extend(self.nodes[i].children.iter().copied());
         }
-        // Largest first: the async worker sheds beyond its queue bound, so
-        // spend the budget on the boxes being steered through.
+        // Largest / closest-to-crosshair targets first: the async worker sheds
+        // beyond its queue bound, so spend the budget on what the user is
+        // actively steering toward.
         ctxs.sort_by(|a, b| b.0.total_cmp(&a.0));
         ctxs.truncate(128);
-        for (_, ctx) in ctxs {
-            let _ = self.lm.predict(&ctx);
+        for (priority, ctx) in ctxs {
+            let _ = self.lm.predict_with_priority(&ctx, priority);
         }
     }
 
@@ -578,7 +592,8 @@ impl Engine {
             return;
         }
         let opens = self.nodes[i].opens;
-        let weights = self.alphabet.item_weights(opens, dist);
+        let prev_char = self.prev_char_of(i);
+        let weights = self.alphabet.item_weights_for_context(opens, dist, prev_char);
         if weights.len() != self.nodes[i].children.len() {
             return;
         }
@@ -729,7 +744,8 @@ impl Engine {
     }
 
     /// Tell the LM where the user is steering (deepest expanded node under
-    /// the view center) so it can re-prioritize and speculate (SPEC §6.6).
+    /// the view center) so it can re-prioritize and speculate (SPEC §6.6), and
+    /// refresh screen-area priorities while async predictions are in flight.
     fn send_frame_hint(&mut self) {
         let path = self.center_path();
         let deepest_expanded = path
@@ -738,12 +754,29 @@ impl Engine {
             .find(|&&i| self.nodes[i].expanded)
             .copied()
             .unwrap_or(ROOT);
-        if self.last_frame_hint_node == Some(deepest_expanded) {
-            return;
+        if self.last_frame_hint_node != Some(deepest_expanded) {
+            let ctx = self.context_of(deepest_expanded);
+            self.lm.frame_hint(&ctx);
+            self.last_frame_hint_node = Some(deepest_expanded);
         }
-        let ctx = self.context_of(deepest_expanded);
-        self.lm.frame_hint(&ctx);
-        self.last_frame_hint_node = Some(deepest_expanded);
+        if self.lm.has_pending_work() {
+            let mut prios: Vec<(Vec<u8>, f32)> = Vec::new();
+            let mut stack = vec![ROOT];
+            while let Some(i) = stack.pop() {
+                let n = &self.nodes[i];
+                if !n.alive || !n.expanded || n.hi <= self.view_lo || n.lo >= self.view_hi {
+                    continue;
+                }
+                if !n.is_group() {
+                    let prio = self.node_priority(n.lo, n.hi);
+                    prios.push((self.context_of(i), prio));
+                }
+                stack.extend(self.nodes[i].children.iter().copied());
+            }
+            prios.sort_by(|a, b| b.1.total_cmp(&a.1));
+            prios.truncate(24);
+            self.lm.update_priorities(&prios);
+        }
     }
 
     fn zoom(&mut self, input: PointerInput, dt: f64) {
@@ -1048,10 +1081,12 @@ impl Engine {
             (n.lo, n.hi, n.depth, n.opens)
         };
         let ctx = self.context_of(i);
-        let dist = self.lm.predict(&ctx);
+        let priority = self.node_priority(lo, hi);
+        let dist = self.lm.predict_with_priority(&ctx, priority);
         debug_assert_eq!(dist.len(), self.alphabet.len());
         let items: Vec<Item> = self.alphabet.items(opens).to_vec();
-        let weights = self.alphabet.item_weights(opens, &dist);
+        let prev_char = self.prev_char_of(i);
+        let weights = self.alphabet.item_weights_for_context(opens, &dist, prev_char);
         let total: f64 = weights.iter().sum::<f64>().max(f64::MIN_POSITIVE);
         let w = hi - lo;
         let mut cursor = lo;
@@ -1123,6 +1158,21 @@ impl Engine {
             self.nodes[c].anim_target = None;
             stack.extend(std::mem::take(&mut self.nodes[c].children));
         }
+    }
+
+    /// Last leaf character in the context of node `i`, if any (O(1) lookup,
+    /// skipping transparent group boxes).
+    fn prev_char_of(&self, i: usize) -> Option<char> {
+        let mut cur = i;
+        while cur != ROOT {
+            if let Some(s) = self.nodes[cur].as_char() {
+                return Some(self.alphabet.char_of(s));
+            }
+            cur = self.nodes[cur].parent;
+        }
+        self.frame_chars
+            .checked_sub(1)
+            .map(|idx| self.alphabet.char_of(self.committed[idx]))
     }
 
     /// Frame-absorbed text plus the leaf characters from frame root to node
@@ -1399,7 +1449,8 @@ impl Engine {
                     _ => {
                         node = None;
                         let dist = self.lm.predict(&ctx);
-                        let weights = self.alphabet.item_weights(opens, &dist);
+                        let prev_char = ctx.last().map(|&s| self.alphabet.char_of(s));
+                        let weights = self.alphabet.item_weights_for_context(opens, &dist, prev_char);
                         let total: f64 = weights.iter().sum::<f64>().max(f64::MIN_POSITIVE);
                         let before: f64 = weights[..k].iter().sum();
                         let w = hi - lo;
