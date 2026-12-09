@@ -10,6 +10,7 @@
   wayland,
   libxkbcommon,
   vulkan-headers,
+  spirv-headers,
   vulkan-loader,
   libGL,
   libx11,
@@ -63,6 +64,7 @@ rustPlatform.buildRustPackage {
   buildInputs = runtimeLibs ++ [
     fontconfig
     vulkan-headers
+    spirv-headers
   ];
 
   env.LIBCLANG_PATH = "${lib.getLib llvmPackages.libclang}/lib";
